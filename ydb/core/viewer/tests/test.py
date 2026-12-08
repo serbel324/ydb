@@ -646,6 +646,7 @@ class TestViewer(object):
                                     'PublicKeys',
                                     'HashesInitParams',
                                     })
+        replace_with_types.update({'DatabaseSchemaVersion'})
 
         # groups
         # Fresh reservations make usage depend on asynchronous writes and compaction, including zero values.
@@ -654,6 +655,7 @@ class TestViewer(object):
                                    'MaxVDiskRawUsage',
                                    })
         replace_with_values.update({'Available',
+                                    'AllocationUnits',
                                     'Limit',
                                     'MaxPDiskUsage',
                                     'MaxNormalizedOccupancy',
@@ -1043,7 +1045,9 @@ class TestViewer(object):
             }),
             cls.get_viewer_normalized("/viewer/groups", {
                 'filter_group_by': 'CapacityAlert',
-                'filter_group': 'GREEN'
+                'filter_group': 'GREEN',
+                'fields_required': 'AllocationUnits,BridgeMode,BridgeSyncStatus',
+                'ui64': 'true',
             })
         ]
 
