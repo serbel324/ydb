@@ -17,6 +17,14 @@ namespace NKikimrBlobStorage {
 
 namespace NKikimr {
 
+    struct TEvBlobStorage::TEvControllerSampleVDisks : TEventPB<TEvControllerSampleVDisks,
+            NKikimrBlobStorage::TEvControllerSampleVDisks, EvControllerSampleVDisks>
+    {};
+
+    struct TEvBlobStorage::TEvSampleVDisk : TEventLocal<TEvSampleVDisk, EvSampleVDisk> {
+        NKikimrBlobStorage::TVDiskConsumptionSample Sample;
+    };
+
     struct TEvBlobStorage::TEvControllerUpdateDiskStatus : TEventPB<
             TEvBlobStorage::TEvControllerUpdateDiskStatus,
             NKikimrBlobStorage::TEvControllerUpdateDiskStatus,

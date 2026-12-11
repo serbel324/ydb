@@ -21,6 +21,8 @@ void TNodeWarden::EstablishPipe() {
         .DoFirstRetryInstantly = false,
     }));
     RegisteredAtController = false;
+    ConsumptionRound = {};
+    PendingConsumptionSamples.clear();
     ++ControllerServiceSetGeneration;
     ControllerServicesDropped = false; // this registration brings full state
 
@@ -112,6 +114,7 @@ void TNodeWarden::SendRegisterNode() {
         WorkingLocalDrives);
     FillInVDiskStatus(ev->Record.MutableVDiskStatus(), true);
     ev->Record.SetDeclarativePDiskManagement(true);
+    ev->Record.SetSupportsVDiskConsumptionSampling(true);
 
     for (const auto& [key, pdisk] : LocalPDisks) {
         if (pdisk.ShredGenerationIssued) {

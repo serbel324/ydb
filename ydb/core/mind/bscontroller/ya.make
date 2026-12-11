@@ -31,6 +31,8 @@ SRCS(
     config.h
     console_interaction.h
     console_interaction.cpp
+    cost_window.cpp
+    cost_window.h
     database_space.cpp
     database_space.h
     ddisk.cpp
@@ -90,6 +92,7 @@ SRCS(
 )
 
 PEERDIR(
+    library/cpp/time_provider
     ydb/library/actors/core
     ydb/library/yaml_config
     ydb/core/base

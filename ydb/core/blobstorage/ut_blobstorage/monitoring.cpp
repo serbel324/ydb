@@ -1,3 +1,4 @@
+#include <ydb/core/base/tablet_pipe.h>
 #include <ydb/core/blobstorage/ut_blobstorage/lib/env.h>
 #include <ydb/core/blobstorage/ut_blobstorage/lib/common.h>
 #include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo.h>
@@ -367,6 +368,89 @@ void TestDiskTimeAvailableScaling() {
 Y_UNIT_TEST_SUITE(DiskTimeAvailable) {
     Y_UNIT_TEST(Scaling) {
         TestDiskTimeAvailableScaling();
+    }
+}
+
+Y_UNIT_TEST_SUITE(VDiskConsumptionSampling) {
+    Y_UNIT_TEST(OnlyFreshRepliesFromCurrentVDiskReachController) {
+        TTestCtxBase ctx({.NodeCount = 1, .Erasure = TBlobStorageGroupType::ErasureNone});
+        ctx.CreateOneGroup();
+        TEnvironmentSetup& env = *ctx.Env;
+        const TIntrusivePtr<TBlobStorageGroupInfo> group = env.GetGroupInfo(ctx.GroupId);
+        const TVDiskID disk = group->GetVDiskId(0);
+        const auto [nodeId, pdiskId, slotId] = DecomposeVDiskServiceId(group->GetActorId(0));
+        const TActorId warden = env.Runtime->GetNode(nodeId)->ActorSystem->LookupLocalService(
+            MakeBlobStorageNodeWardenID(nodeId));
+
+        using TReport = TEvBlobStorage::TEvControllerUpdateDiskStatus;
+        std::vector<NKikimrBlobStorage::TVDiskConsumptionSample> reports;
+        std::unique_ptr<IEventHandle> held;
+        bool holdLocalReplies = false;
+        env.Runtime->FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& event) {
+            if (event->Type != TReport::EventType) {
+                return true;
+            }
+            const auto& record = event->Get<TReport>()->Record;
+            for (const auto& sample : record.GetConsumptionSamples()) {
+                const TVDiskID sampledDisk = VDiskIDFromVDiskID(sample.GetVDiskId());
+                UNIT_ASSERT(IsDynamicGroup(sampledDisk.GroupID));
+                if (sampledDisk != disk) {
+                    continue;
+                }
+                if (event->GetRecipientRewrite() == warden && holdLocalReplies) {
+                    if (!held) {
+                        held = std::move(event);
+                    }
+                    return false;
+                }
+                if (event->GetTypeRewrite() == TEvTabletPipe::EvSend && event->Sender == warden) {
+                    UNIT_ASSERT_VALUES_EQUAL(record.VDisksMetricsSize(), 0);
+                    UNIT_ASSERT_VALUES_EQUAL(sample.GetVSlotId().GetNodeId(), nodeId);
+                    UNIT_ASSERT_VALUES_EQUAL(sample.GetVSlotId().GetPDiskId(), pdiskId);
+                    UNIT_ASSERT_VALUES_EQUAL(sample.GetVSlotId().GetVSlotId(), slotId);
+                    UNIT_ASSERT(sample.HasModeledCostNs());
+                    reports.push_back(sample);
+                }
+            }
+            return true;
+        };
+        env.Sim(TDuration::Seconds(25));
+        UNIT_ASSERT_GE(reports.size(), 2);
+        const ui64 incarnation = reports.back().GetTrackerIncarnation();
+        UNIT_ASSERT(incarnation);
+        UNIT_ASSERT_GT(reports.back().GetRound(), reports.front().GetRound());
+        UNIT_ASSERT_VALUES_EQUAL(reports.front().GetTrackerIncarnation(), incarnation);
+
+        // Dropping samples across several requests must also suppress reports on the periodic metrics path.
+        holdLocalReplies = true;
+        reports.clear();
+        env.Sim(TDuration::Seconds(25));
+        UNIT_ASSERT(held);
+        UNIT_ASSERT(reports.empty());
+        const ui64 staleRound = held->Get<TReport>()->Record.GetConsumptionSamples(0).GetRound();
+        holdLocalReplies = false;
+        env.Runtime->Send(std::move(held), nodeId);
+        env.Sim(TDuration::Seconds(15));
+        UNIT_ASSERT(!reports.empty());
+        for (const auto& sample : reports) {
+            UNIT_ASSERT_GT(sample.GetRound(), staleRound);
+        }
+
+        // This time, release a reply from the current round just after restarting that same physical slot.
+        holdLocalReplies = true;
+        const TInstant deadline = env.Now() + TDuration::Seconds(15);
+        env.Runtime->Sim([&] { return !held && env.Now() < deadline; });
+        UNIT_ASSERT(held);
+        reports.clear();
+        holdLocalReplies = false;
+        env.Runtime->Send(new IEventHandle(warden, {}, new TEvBlobStorage::TEvAskRestartVDisk(pdiskId, disk)), nodeId);
+        env.Runtime->Send(std::move(held), nodeId);
+        env.Sim(TDuration::Seconds(30));
+        UNIT_ASSERT(!reports.empty());
+        for (const auto& sample : reports) {
+            UNIT_ASSERT_UNEQUAL(sample.GetTrackerIncarnation(), incarnation);
+        }
+        env.Runtime->FilterFunction = {};
     }
 }
 

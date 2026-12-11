@@ -196,6 +196,8 @@ STATEFN(TNodeWarden::StateOnline) {
         hFunc(TEvBlobStorage::TEvControllerNodeServiceSetUpdate, Handle);
         hFunc(TEvBlobStorage::TEvUpdateGroupInfo, Handle);
         hFunc(TEvBlobStorage::TEvControllerUpdateDiskStatus, Handle);
+        hFunc(TEvBlobStorage::TEvControllerSampleVDisks, Handle);
+        cFunc(TEvPrivate::EvSendConsumptionSamples, SendConsumptionSamples);
         hFunc(TEvBlobStorage::TEvControllerGroupMetricsExchange, Handle);
         hFunc(TEvBlobStorage::TEvControllerSubscribeDatabaseSpace, Handle);
         hFunc(TEvBlobStorage::TEvControllerDatabaseSpaceState, Handle);
@@ -1419,6 +1421,46 @@ void TNodeWarden::SendUnfinishedRequests() {
     }
 }
 
+void TNodeWarden::Handle(TEvBlobStorage::TEvControllerSampleVDisks::TPtr ev) {
+    const auto& record = ev->Get()->Record;
+    const std::pair<ui64, ui64> round{record.GetEpoch(), record.GetRound()};
+    if (!RegisteredAtController || !record.HasEpoch() || !record.HasRound() || round <= ConsumptionRound) {
+        return;
+    }
+
+    ConsumptionRound = round;
+    PendingConsumptionSamples.clear();
+    for (const auto& [slotId, vdisk] : LocalVDisks) {
+        if (vdisk.RuntimeData && !vdisk.RuntimeData->DDisk && IsDynamicGroup(vdisk.RuntimeData->GroupInfo->GroupID)) {
+            std::unique_ptr<TEvBlobStorage::TEvSampleVDisk> request = std::make_unique<TEvBlobStorage::TEvSampleVDisk>();
+            request->Sample.SetEpoch(record.GetEpoch());
+            request->Sample.SetRound(record.GetRound());
+            Send(vdisk.RuntimeData->ActorId, std::move(request));
+        }
+    }
+}
+
+void TNodeWarden::SendConsumptionSamples() {
+    std::unique_ptr<TEvBlobStorage::TEvControllerUpdateDiskStatus> report =
+        std::make_unique<TEvBlobStorage::TEvControllerUpdateDiskStatus>();
+    for (NKikimrBlobStorage::TVDiskConsumptionSample& sample : PendingConsumptionSamples) {
+        const auto slot = LocalVDisks.find(TVSlotId(sample.GetVSlotId()));
+        if (slot == LocalVDisks.end()) {
+            continue;
+        }
+        const TVDiskRecord& vdisk = slot->second;
+        // A restart or a generation change may have overtaken the reply. Never relabel such a snapshot.
+        if (vdisk.RuntimeData && !vdisk.RuntimeData->DDisk && vdisk.WhiteboardInstanceGuid == sample.GetTrackerIncarnation()
+                && vdisk.GetVDiskId() == VDiskIDFromVDiskID(sample.GetVDiskId())) {
+            report->Record.AddConsumptionSamples()->Swap(&sample);
+        }
+    }
+    PendingConsumptionSamples.clear();
+    if (report->Record.ConsumptionSamplesSize()) {
+        SendToController(std::move(report));
+    }
+}
+
 void TNodeWarden::Handle(TEvBlobStorage::TEvControllerUpdateDiskStatus::TPtr ev) {
     YDB_LOG_TRACE_COMP(BS_NODE, "Handle(TEvBlobStorage::TEvControllerUpdateDiskStatus)",
         {"marker", "NW38"});
@@ -1433,6 +1475,18 @@ void TNodeWarden::Handle(TEvBlobStorage::TEvControllerUpdateDiskStatus::TPtr ev)
     };
 
     auto& record = ev->Get()->Record;
+
+    for (auto& sample : *record.MutableConsumptionSamples()) {
+        if (!RegisteredAtController || !sample.HasEpoch() || !sample.HasRound() ||
+                std::pair<ui64, ui64>{sample.GetEpoch(), sample.GetRound()} != ConsumptionRound) {
+            continue;
+        }
+        if (PendingConsumptionSamples.empty()) {
+            // Batch independent local replies without waiting for recovering or stopped VDisks.
+            Schedule(TDuration::MilliSeconds(50), new TEvPrivate::TEvSendConsumptionSamples);
+        }
+        PendingConsumptionSamples.emplace_back(std::move(sample));
+    }
 
     std::unique_ptr<TEvBlobStorage::TEvControllerUpdateDiskStatus> updateDiskStatus;
     bool spaceColorWorsened = false;

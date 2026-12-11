@@ -1,0 +1,76 @@
+#pragma once
+
+#include "types.h"
+
+#include <library/cpp/time_provider/monotonic.h>
+
+#include <deque>
+#include <map>
+#include <optional>
+#include <set>
+
+namespace NKikimrBlobStorage {
+    class TVDiskConsumptionSample;
+}
+
+namespace NKikimr::NBsController {
+
+    class TStoragePoolCostWindow {
+    public:
+        static constexpr TDuration DefaultWindow = TDuration::Minutes(5);
+        static constexpr TDuration RoundInterval = TDuration::Seconds(10);
+
+        struct TBounds {
+            std::optional<ui64> ChargedNs;
+            std::optional<ui64> BurstRedNs;
+            std::optional<ui64> AvailableNs;
+        };
+
+        void SetWindow(TDuration window);
+        // Call after each committed membership change, including creation of an empty pool.
+        void SetPool(TBoxStoragePoolId poolId, const std::set<TVSlotId>& slots, TMonotonic now);
+        void RemovePool(TBoxStoragePoolId poolId);
+        void OpenRound(ui64 round, TMonotonic opened);
+        // The controller verifies the epoch, sender and VDisk identity before accepting a reply.
+        void AddSample(const TVSlotId& slotId, TMonotonic received, const NKikimrBlobStorage::TVDiskConsumptionSample& sample);
+        TBounds GetBounds(TBoxStoragePoolId poolId) const;
+
+    private:
+        struct TIntegral {
+            ui64 Nanoseconds;
+            ui32 Millionths;
+        };
+
+        struct TSample {
+            TMonotonic Opened;
+            TMonotonic Received;
+            ui64 Incarnation;
+            std::optional<ui64> Charged;
+            std::optional<ui64> BurstLower;
+            std::optional<ui64> BurstUpper;
+            std::optional<TIntegral> Available;
+        };
+
+        struct TSlot {
+            TBoxStoragePoolId PoolId;
+            ui64 LastRound;
+            std::deque<TSample> History;
+        };
+
+        struct TPool {
+            TMonotonic MembershipSince;
+            std::set<TVSlotId> Slots;
+        };
+
+        TDuration Window = DefaultWindow;
+        ui64 Round = 0;
+        TMonotonic Opened;
+        std::map<TBoxStoragePoolId, TPool> Pools;
+        std::map<TVSlotId, TSlot> Slots;
+
+        void TrimHistory(TSlot& slot);
+        TBounds SlotBounds(const TSlot& slot, TMonotonic start) const;
+        static std::optional<ui64> IntegralDelta(const TIntegral& early, const TIntegral& late);
+    };
+
+} // namespace NKikimr::NBsController

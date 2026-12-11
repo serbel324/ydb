@@ -4,6 +4,7 @@
 #include <util/system/hp_timer.h>
 
 #include <atomic>
+#include <optional>
 #include <utility>
 
 namespace NKikimr {
@@ -30,10 +31,29 @@ public:
     // Cumulative {green, red} including idle time through this poll. An overlapping
     // writer can finish adding its interval after the counters have been sampled.
     std::pair<ui64, ui64> OverflowStats();
+    struct TRedTimeBounds {
+        ui64 LowerNs;
+        ui64 UpperNs;
+    };
+
+    // Single sampler. Bounds cover cumulative red time through the final bucket clock reading.
+    // A clock discontinuity or an ambiguous compact timestamp invalidates future samples.
+    std::optional<TRedTimeBounds> SampleRedTimeBounds();
+    // The same sampler can use periodic rate updates to establish compact timestamp continuity
+    // between samples, even while the consumer of the bounds is disconnected.
+    void SetReplenishmentRateAndPollBounds(ui64 volumePerSecond);
     void SetReplenishmentRate(ui64 volumePerSecond);
     void SetCapacity(ui64 capacityLimit);
 
 private:
+    friend struct TLockFreeLightBucketTestPeer;
+
+    struct TClaimedInterval {
+        ui64 PollTick;
+        ui64 RedNs;
+        ui64 GreenNs;
+    };
+
     struct alignas(16) TFullState {
         static constexpr i64 Scale = 1;
         i64 Balance;
@@ -56,12 +76,20 @@ private:
 
     static i64 CapacityLimit(ui64 capacity);
     ui64 NowNs() const;
+    ui64 NowTicks() const;
+    ui64 TakeAndGetTick(ui64 volume);
+    bool RecordBoundsPoll(ui64 pollTick, ui64 end);
+    TClaimedInterval Claim(ui64 volume);
+    void Publish(const TClaimedInterval& interval);
     template<class TState>
-    void Update(TState& storage, ui64 volume);
+    TClaimedInterval Update(TState& storage, ui64 volume);
 
     const THPTimer Timer;
     const TIntrusivePtr<ITimeProvider> TimeProvider;
     const EDebtLimit DebtLimit;
+    const ui64 InitialTick;
+    ui64 LastPollTick;
+    std::optional<ui64> LastBoundsTick;
     std::atomic<i64> Capacity;
     std::atomic<ui64> Rate;
     std::atomic<ui64> GreenNs{0};

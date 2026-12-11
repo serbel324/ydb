@@ -587,6 +587,7 @@ void CopyInfo(TDstMap& dst, TDeletedSet& deleted, const TSrcMap& src, TChangedSe
 
 void TBlobStorageController::UpdateSystemViews() {
     const TMonotonic now = TActivationContext::Monotonic();
+    AdvanceDiskTimeWindow(now);
     const TDuration expiration = TDuration::Seconds(15);
     for (auto& [key, value] : VSlots) {
         if (!value->VDiskStatus && value->VDiskStatusTimestamp + expiration <= now) {
@@ -657,6 +658,20 @@ void TBlobStorageController::UpdateSystemViews() {
         CopyInfo(state.StoragePools, update->DeletedStoragePools, StoragePools, SysViewChangedStoragePools, finder,
             BridgeInfo.get());
         for (auto& [poolId, pb] : state.StoragePools) {
+            pb.SetDiskTimeWindowEnd(PublishedDiskTimeWindowEnd.MicroSeconds());
+            pb.SetDiskTimeWindowDuration(static_cast<i64>(PublishedDiskTimeWindowDuration.MicroSeconds()));
+            if (const auto it = PublishedDiskTimeBounds.find(poolId); it != PublishedDiskTimeBounds.end()) {
+                const TStoragePoolCostWindow::TBounds& bounds = it->second;
+                if (bounds.AvailableNs) {
+                    pb.SetAvailableDiskTimeLowerBoundNs(*bounds.AvailableNs);
+                }
+                if (bounds.ChargedNs) {
+                    pb.SetConsumedDiskTimeUpperBoundNs(*bounds.ChargedNs);
+                }
+                if (bounds.BurstRedNs) {
+                    pb.SetBurstVDiskTimeUpperBoundNs(*bounds.BurstRedNs);
+                }
+            }
             if (const auto poolState = DatabaseSpace.GetPoolState(poolId)) {
                 if (poolState->BestColor) {
                     pb.SetBestSpaceColor(NKikimrBlobStorage::TPDiskSpaceColor::E_Name(*poolState->BestColor));

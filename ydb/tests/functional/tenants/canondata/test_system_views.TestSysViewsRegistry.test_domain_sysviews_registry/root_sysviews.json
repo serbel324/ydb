@@ -450,6 +450,26 @@
       {
         "name": "SpaceExhausted",
         "type": "Bool?"
+      },
+      {
+        "name": "DiskTimeWindowEnd",
+        "type": "Timestamp?"
+      },
+      {
+        "name": "DiskTimeWindowDuration",
+        "type": "Interval?"
+      },
+      {
+        "name": "AvailableDiskTimeLowerBoundNs",
+        "type": "Uint64?"
+      },
+      {
+        "name": "ConsumedDiskTimeUpperBoundNs",
+        "type": "Uint64?"
+      },
+      {
+        "name": "BurstVDiskTimeUpperBoundNs",
+        "type": "Uint64?"
       }
     ],
     "primary_key": [

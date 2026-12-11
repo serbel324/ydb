@@ -10,7 +10,11 @@
 #include <ydb/core/blobstorage/base/blobstorage_events.h>
 #include <ydb/library/lockfree_bucket/light_bucket.h>
 
+#include <library/cpp/time_provider/monotonic.h>
+
+#include <atomic>
 #include <concepts>
+#include <optional>
 #include <type_traits>
 
 namespace NKikimr {
@@ -319,6 +323,15 @@ private:
     TControlWrapper DiskTimeAvailableScale;
     TLockFreeLightBucket Bucket;
 
+    std::atomic<ui64> ModeledCostNs{0};
+    std::atomic<bool> ModeledCostOverflow{false};
+
+    // The disk space tracker owns the fair-share integral, including rate changes.
+    std::optional<TMonotonic> FairShareUpdatedAt;
+    ui64 FairShareRateNsPerSecond = 0;
+    std::optional<ui64> FairShareNs{0};
+    ui32 FairShareRemainder = 0; // Millionths of a nanosecond.
+
     // Only the burst-counter publisher updates these totals.
     ui64 PublishedGreenMs = 0;
     ui64 PublishedRedMs = 0;
@@ -347,7 +360,16 @@ public:
     }
 
     void CountRequest(ui64 cost);
-    void UpdatePDiskParameters(ui32 numOwners, ui32 expectedSlotCount);
+    struct TConsumptionSample {
+        std::optional<ui64> ModeledCostNs;
+        std::optional<ui64> FairShareNs;
+        ui32 FairShareRemainder = 0;
+        std::optional<TLockFreeLightBucket::TRedTimeBounds> Burst;
+    };
+
+    // These two operations are serialized by the disk space tracker.
+    void UpdatePDiskParameters(ui32 numOwners, ui32 expectedSlotCount, TMonotonic now);
+    TConsumptionSample SampleConsumption(TMonotonic now);
     void PublishBurstCounters();
 
 public:
@@ -400,6 +422,7 @@ public:
 
 private:
     ui64 GetBucketCapacity() const;
+    void AccumulateFairShare(TMonotonic now);
 };
 
 } // NKikimr

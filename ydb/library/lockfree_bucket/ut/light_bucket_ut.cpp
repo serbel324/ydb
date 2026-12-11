@@ -9,6 +9,16 @@
 #include <vector>
 
 namespace NKikimr {
+
+struct TLockFreeLightBucketTestPeer {
+    template<class TObserver>
+    static void TakeWithDelayedPublication(TLockFreeLightBucket& bucket, ui64 volume, TObserver whileUnpublished) {
+        const TLockFreeLightBucket::TClaimedInterval interval = bucket.Claim(volume);
+        whileUnpublished();
+        bucket.Publish(interval);
+    }
+};
+
 namespace {
 
 constexpr ui64 Second = 1'000'000'000;
@@ -54,6 +64,94 @@ Y_UNIT_TEST_SUITE(TLockFreeLightBucketTest) {
         bucket.Take(20'000);
         clock->SetTimeNs(11 * Second);
         CheckStats(bucket, 7 * Second, 3 * Second);
+    }
+
+    Y_UNIT_TEST(RedBoundsIncludeAWriterOvertakingTheSampler) {
+        // Run a writer on the final clock read, after the sampler has loaded the counters.
+        struct TWriterClock final : ITimeProvider {
+            ui32 ReadsUntilWriter = 0;
+            TInstant Time = TInstant::Seconds(10);
+            TLockFreeLightBucket* Bucket = nullptr;
+
+            TInstant Now() override {
+                if (ReadsUntilWriter && --ReadsUntilWriter == 0) {
+                    Time += TDuration::Seconds(1);
+                    Bucket->Take(1);
+                }
+                return Time;
+            }
+        };
+        const TIntrusivePtr<TWriterClock> clock = MakeIntrusive<TWriterClock>();
+        TLockFreeLightBucket bucket(0, 0, clock);
+        clock->Bucket = &bucket;
+        bucket.Take(1);
+        clock->Time += TDuration::Seconds(1);
+        clock->ReadsUntilWriter = 2;
+        std::optional<TLockFreeLightBucket::TRedTimeBounds> bounds = bucket.SampleRedTimeBounds();
+        UNIT_ASSERT(bounds);
+        UNIT_ASSERT_VALUES_EQUAL(bounds->LowerNs, Second);
+        UNIT_ASSERT_VALUES_EQUAL(bounds->UpperNs, 2 * Second);
+        bounds = bucket.SampleRedTimeBounds();
+        UNIT_ASSERT(bounds);
+        UNIT_ASSERT_VALUES_EQUAL(bounds->LowerNs, 2 * Second);
+        UNIT_ASSERT_VALUES_EQUAL(bounds->UpperNs, 2 * Second);
+    }
+
+    Y_UNIT_TEST(DelayedGreenPublicationCanLowerTheNextUpperBound) {
+        const TIntrusivePtr<TTestClock> clock = MakeIntrusive<TTestClock>();
+        TLockFreeLightBucket bucket(0, 0, clock);
+        clock->SetTimeNs(Second);
+        TLockFreeLightBucketTestPeer::TakeWithDelayedPublication(bucket, 1, [&] {
+            // The writer claimed a green second and left the bucket red. Its green second
+            // is still missing, while the sampler can already settle the next red second.
+            clock->SetTimeNs(2 * Second);
+            const std::optional<TLockFreeLightBucket::TRedTimeBounds> bounds = bucket.SampleRedTimeBounds();
+            UNIT_ASSERT(bounds);
+            UNIT_ASSERT_VALUES_EQUAL(bounds->LowerNs, Second);
+            UNIT_ASSERT_VALUES_EQUAL(bounds->UpperNs, 2 * Second);
+        });
+        const std::optional<TLockFreeLightBucket::TRedTimeBounds> bounds = bucket.SampleRedTimeBounds();
+        UNIT_ASSERT(bounds);
+        UNIT_ASSERT_VALUES_EQUAL(bounds->LowerNs, Second);
+        UNIT_ASSERT_VALUES_EQUAL(bounds->UpperNs, Second);
+    }
+
+    Y_UNIT_TEST(RedBoundsUseTheInitialTickAndRejectClockRegression) {
+        constexpr ui64 start = (ui64{1} << 32) * 1'000 - 2'000;
+        const TIntrusivePtr<TTestClock> clock = MakeIntrusive<TTestClock>();
+        clock->SetTimeNs(start);
+        TLockFreeLightBucket bucket(0, 1'000, clock);
+        bucket.Take(1);
+        clock->SetTimeNs(start + Second);
+        const std::optional<TLockFreeLightBucket::TRedTimeBounds> bounds = bucket.SampleRedTimeBounds();
+        UNIT_ASSERT(bounds);
+        UNIT_ASSERT_VALUES_EQUAL(bounds->LowerNs, 1'000'000);
+        UNIT_ASSERT_VALUES_EQUAL(bounds->UpperNs, 1'000'000);
+        clock->SetTimeNs(start + Second - 1'000);
+        UNIT_ASSERT(!bucket.SampleRedTimeBounds());
+        clock->SetTimeNs(start + 2 * Second);
+        UNIT_ASSERT(!bucket.SampleRedTimeBounds());
+    }
+
+    Y_UNIT_TEST(RedBoundsRequireAnUnambiguousCompactPollInterval) {
+        constexpr ui64 halfWrap = (ui64{1} << 31) * 1'000;
+        const TIntrusivePtr<TTestClock> clock = MakeIntrusive<TTestClock>();
+        TLockFreeLightBucket bucket(0, 0, clock);
+        bucket.Take(1);
+        clock->SetTimeNs(halfWrap - 1'000);
+        const std::optional<TLockFreeLightBucket::TRedTimeBounds> beforeGap = bucket.SampleRedTimeBounds();
+        UNIT_ASSERT(beforeGap);
+        UNIT_ASSERT_VALUES_EQUAL(beforeGap->LowerNs, halfWrap - 1'000);
+        UNIT_ASSERT_VALUES_EQUAL(beforeGap->UpperNs, halfWrap - 1'000);
+        clock->SetTimeNs(2 * halfWrap - 1'000);
+        const std::optional<TLockFreeLightBucket::TRedTimeBounds> afterGap = bucket.SampleRedTimeBounds();
+        if constexpr (HasFullState) {
+            UNIT_ASSERT(afterGap);
+            UNIT_ASSERT_VALUES_EQUAL(afterGap->LowerNs, 2 * halfWrap - 1'000);
+            UNIT_ASSERT_VALUES_EQUAL(afterGap->UpperNs, 2 * halfWrap - 1'000);
+        } else {
+            UNIT_ASSERT(!afterGap);
+        }
     }
 
     Y_UNIT_TEST(RefillCanRecoverBeforeAnotherWithdrawal) {

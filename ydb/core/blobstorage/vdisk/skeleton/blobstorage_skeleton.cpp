@@ -3742,6 +3742,18 @@ namespace NKikimr {
             Send(ev->Sender, result.release());
         }
 
+        void Handle(TEvBlobStorage::TEvSampleVDisk::TPtr& ev) {
+            auto& sample = ev->Get()->Sample;
+            VDiskIDFromVDiskID(SelfVDiskId, sample.MutableVDiskId());
+            auto* slot = sample.MutableVSlotId();
+            slot->SetNodeId(SelfId().NodeId());
+            slot->SetPDiskId(Config->BaseInfo.PDiskId);
+            slot->SetVSlotId(Config->BaseInfo.VDiskSlotId);
+            // The tracker is created once during local recovery for this VDisk actor incarnation.
+            sample.SetTrackerIncarnation(Config->BaseInfo.WhiteboardInstanceGuid);
+            Forward(ev, Db->DskSpaceTrackerID);
+        }
+
         // NOTES: we have 4 state functions, one of which is an error state (StateDatabaseError) and
         // others are good: StateLocalRecovery, StateSyncGuidRecovery, StateNormal
         // We switch between states in the following manner:
@@ -3763,6 +3775,7 @@ namespace NKikimr {
     }
 
         COUNTED_STRICT_STFUNC(StateLocalRecovery,
+            IgnoreFunc(TEvBlobStorage::TEvSampleVDisk)
             // We should not get these requests while performing LocalRecovery
             // TEvBlobStorage::TEvVPut
             // TEvDelLogoBlobDataSyncLog
@@ -3823,6 +3836,7 @@ namespace NKikimr {
         )
 
         COUNTED_STRICT_STFUNC(StateSyncGuidRecovery,
+            hFunc(TEvBlobStorage::TEvSampleVDisk, Handle)
             HFunc(TEvBlobStorage::TEvVPut, HandlePutSyncGuidRecovery)
             HFunc(TEvHullLogHugeBlob, Handle)
             HFunc(TEvDelLogoBlobDataSyncLog, Handle)
@@ -3897,6 +3911,7 @@ namespace NKikimr {
         )
 
         COUNTED_STRICT_STFUNC(StateNormal,
+            hFunc(TEvBlobStorage::TEvSampleVDisk, Handle)
             IgnoreFunc(NConsole::TEvConfigsDispatcher::TEvSetConfigSubscriptionResponse);
             HFunc(NConsole::TEvConsole::TEvConfigNotificationRequest, Handle);
             HFunc(TEvBlobStorage::TEvVMovedPatch, Handle)
@@ -3990,6 +4005,7 @@ namespace NKikimr {
         )
 
         COUNTED_STRICT_STFUNC(StateDatabaseError,
+            IgnoreFunc(TEvBlobStorage::TEvSampleVDisk)
             HFunc(TEvBlobStorage::TEvVSyncGuid, Handle)
             CFunc(TEvBlobStorage::EvCompactionFinished, LevelIndexCompactionFinished)
             CFunc(TEvBlobStorage::EvWakeupEmergencyPutQueue, WakeupEmergencyPutQueue)

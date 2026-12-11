@@ -99,28 +99,37 @@ ui64 TLockFreeLightBucket::NowNs() const {
     return SaturateToUi64(std::max(0.0, Timer.Passed()) * NsPerSecond);
 }
 
+ui64 TLockFreeLightBucket::NowTicks() const {
+    if constexpr (HasFullState) {
+        return NowNs();
+    }
+    return NowNs() / TCompactState::Scale;
+}
+
 TLockFreeLightBucket::TLockFreeLightBucket(ui64 capacityLimit, ui64 volumePerSecond,
         TIntrusivePtr<ITimeProvider> timeProvider, EDebtLimit debtLimit)
     : TimeProvider(std::move(timeProvider))
     , DebtLimit(debtLimit)
+    , InitialTick(NowTicks())
+    , LastPollTick(InitialTick)
+    , LastBoundsTick(InitialTick)
     , Capacity(CapacityLimit(capacityLimit))
     , Rate(volumePerSecond)
 {
     if constexpr (HasFullState) {
-        FullState = {CapacityLimit(capacityLimit), NowNs()};
+        FullState = {CapacityLimit(capacityLimit), InitialTick};
     } else {
-        CompactState = {0, static_cast<ui32>(NowNs() / TCompactState::Scale)};
+        CompactState = {0, static_cast<ui32>(InitialTick)};
         Residual.store(CompactState.SetBalance(CapacityLimit(capacityLimit)), std::memory_order_relaxed);
     }
 }
 
 template<class TState>
-void TLockFreeLightBucket::Update(TState& storage, ui64 volume) {
+TLockFreeLightBucket::TClaimedInterval TLockFreeLightBucket::Update(TState& storage, ui64 volume) {
     using TTimestamp = decltype(TState::Timestamp);
     constexpr bool compact = std::is_same_v<TState, TCompactState>;
     // Reading a new setting acquires the setter's preceding Take(0).
-    // The balance CAS orders withdrawals by its own modification order. The
-    // additive counters publish no other data and can be sampled independently.
+    // The balance CAS orders withdrawals by its own modification order.
     i32 claimedResidual = 0;
     i32 nextResidual = 0;
     if constexpr (compact) {
@@ -133,8 +142,10 @@ void TLockFreeLightBucket::Update(TState& storage, ui64 volume) {
     TState next;
     TUpdate update;
     ui64 elapsedNs;
+    ui64 pollTick;
     do {
-        const TTimestamp now = static_cast<TTimestamp>(NowNs() / TState::Scale);
+        pollTick = NowTicks();
+        const TTimestamp now = static_cast<TTimestamp>(pollTick);
         const TTimestamp elapsed = previous.ElapsedTicks(now);
         next.Timestamp = previous.Timestamp + elapsed;
         elapsedNs = static_cast<ui64>(elapsed) * TState::Scale;
@@ -154,20 +165,36 @@ void TLockFreeLightBucket::Update(TState& storage, ui64 volume) {
             Residual.fetch_add(nextResidual, std::memory_order_relaxed);
         }
     }
-    if (update.RedNs > 0) {
-        RedNs.fetch_add(update.RedNs, std::memory_order_relaxed);
+    return {pollTick, update.RedNs, elapsedNs - update.RedNs};
+}
+
+void TLockFreeLightBucket::Publish(const TClaimedInterval& interval) {
+    // Publication can lag the state CAS. Each RMW extends the release sequence of the
+    // earlier contributions to that counter, including their writers' bucket clock reads.
+    if (interval.RedNs > 0) {
+        RedNs.fetch_add(interval.RedNs, std::memory_order_release);
     }
-    if (elapsedNs > update.RedNs) {
-        GreenNs.fetch_add(elapsedNs - update.RedNs, std::memory_order_relaxed);
+    if (interval.GreenNs > 0) {
+        GreenNs.fetch_add(interval.GreenNs, std::memory_order_release);
     }
 }
 
-void TLockFreeLightBucket::Take(ui64 volume) {
+TLockFreeLightBucket::TClaimedInterval TLockFreeLightBucket::Claim(ui64 volume) {
     if constexpr (HasFullState) {
-        Update(FullState, volume);
+        return Update(FullState, volume);
     } else {
-        Update(CompactState, volume);
+        return Update(CompactState, volume);
     }
+}
+
+ui64 TLockFreeLightBucket::TakeAndGetTick(ui64 volume) {
+    const TClaimedInterval interval = Claim(volume);
+    Publish(interval);
+    return interval.PollTick;
+}
+
+void TLockFreeLightBucket::Take(ui64 volume) {
+    TakeAndGetTick(volume);
 }
 
 void TLockFreeLightBucket::Take(ui64 volume, ui64 capacityLimit) {
@@ -180,6 +207,51 @@ void TLockFreeLightBucket::Take(ui64 volume, ui64 capacityLimit) {
 std::pair<ui64, ui64> TLockFreeLightBucket::OverflowStats() {
     Take(0);
     return {GreenNs.load(std::memory_order_relaxed), RedNs.load(std::memory_order_relaxed)};
+}
+
+bool TLockFreeLightBucket::RecordBoundsPoll(ui64 pollTick, ui64 end) {
+    if (!LastBoundsTick || pollTick < *LastBoundsTick || end < pollTick) {
+        LastBoundsTick.reset();
+        return false;
+    }
+    if constexpr (!HasFullState) {
+        // The last poll settled the state at least through LastPollTick. A larger gap
+        // could hide one or more wraps of the compact timestamp.
+        if (end - LastPollTick > static_cast<ui64>(std::numeric_limits<i32>::max())) {
+            LastBoundsTick.reset();
+            return false;
+        }
+    }
+    LastPollTick = pollTick;
+    LastBoundsTick = end;
+    return true;
+}
+
+std::optional<TLockFreeLightBucket::TRedTimeBounds> TLockFreeLightBucket::SampleRedTimeBounds() {
+    const ui64 pollTick = TakeAndGetTick(0);
+    // Acquire both totals before reading the clock. Every contributing writer's clock read
+    // then happens before end, including writers that overtook this sampler's own poll.
+    const ui64 red = RedNs.load(std::memory_order_acquire);
+    const ui64 green = GreenNs.load(std::memory_order_acquire);
+    const ui64 end = NowTicks();
+    if (!RecordBoundsPoll(pollTick, end)) {
+        return std::nullopt;
+    }
+    ui64 elapsedNs = end - InitialTick;
+    if constexpr (!HasFullState) {
+        elapsedNs *= TCompactState::Scale;
+    }
+    if (green > elapsedNs || red > elapsedNs - green) {
+        LastBoundsTick.reset();
+        return std::nullopt;
+    }
+    return TRedTimeBounds{red, elapsedNs - green};
+}
+
+void TLockFreeLightBucket::SetReplenishmentRateAndPollBounds(ui64 volumePerSecond) {
+    const ui64 pollTick = TakeAndGetTick(0);
+    Rate.store(volumePerSecond, std::memory_order_release);
+    RecordBoundsPoll(pollTick, pollTick);
 }
 
 void TLockFreeLightBucket::SetReplenishmentRate(ui64 volumePerSecond) {
