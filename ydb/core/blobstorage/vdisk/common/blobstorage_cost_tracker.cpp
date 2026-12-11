@@ -2,6 +2,7 @@
 
 #include <ydb/core/blobstorage/pdisk/blobstorage_pdisk.h>
 
+#include <algorithm>
 #include <limits>
 
 namespace NKikimr {
@@ -113,16 +114,26 @@ void TBsCostTracker::AccumulateFairShare(TMonotonic now) {
     FairShareUpdatedAt = now;
 }
 
-void TBsCostTracker::UpdatePDiskParameters(ui32 numOwners, ui32 expectedSlotCount, TMonotonic now) {
+void TBsCostTracker::UpdatePDiskParameters(ui32 numOwners, ui32 expectedSlotCount, IMonotonicTimeProvider& clock) {
     const ui64 totalTime = 1'000'000 * static_cast<ui64>(DiskTimeAvailableScale);
     const ui64 diskTimeAvailable = totalTime / numOwners;
     Bucket.SetReplenishmentRateAndPollBounds(diskTimeAvailable);
     MonGroup->DiskTimeAvailableCtr() = static_cast<i64>(diskTimeAvailable);
     if (expectedSlotCount > 0) {
-        AccumulateFairShare(now);
-        FairShareUpdatedAt = now;
-        FairShareRateNsPerSecond = totalTime / expectedSlotCount;
-        MonGroup->DiskTimeFairShareNs() = static_cast<i64>(FairShareRateNsPerSecond);
+        const ui64 rate = totalTime / expectedSlotCount;
+        const TMonotonic before = clock.Now();
+        MonGroup->DiskTimeFairShareNs() = static_cast<i64>(rate);
+        const TMonotonic after = clock.Now();
+        AccumulateFairShare(before);
+        if (after < before) {
+            FairShareNs.reset();
+        }
+        // The gauge changes somewhere within the bracket. The smaller rate is valid
+        // throughout it. On the first publication the integral only starts at after.
+        FairShareRateNsPerSecond = std::min(FairShareRateNsPerSecond, rate);
+        AccumulateFairShare(after);
+        FairShareUpdatedAt = after;
+        FairShareRateNsPerSecond = rate;
     }
 }
 

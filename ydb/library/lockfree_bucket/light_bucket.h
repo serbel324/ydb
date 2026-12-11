@@ -79,6 +79,7 @@ private:
     ui64 NowTicks() const;
     ui64 TakeAndGetTick(ui64 volume);
     bool RecordBoundsPoll(ui64 pollTick, ui64 end);
+    std::optional<TRedTimeBounds> FinishRedTimeSample(ui64 pollTick);
     TClaimedInterval Claim(ui64 volume);
     void Publish(const TClaimedInterval& interval);
     template<class TState>
@@ -94,6 +95,7 @@ private:
     std::atomic<ui64> Rate;
     std::atomic<ui64> GreenNs{0};
     std::atomic<ui64> RedNs{0};
+    std::atomic<ui64> LatestPublishedTick{0};
     std::atomic<i32> Residual{0};
 
     // Use the same cache-line alignment as TLockFreeBucket while keeping each CAS operand its native width.

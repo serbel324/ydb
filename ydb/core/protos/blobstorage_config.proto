@@ -665,6 +665,7 @@ message TBscConfig {
     optional uint64 BridgeSyncTotalRateBytesPerSecond = 20; // see TUpdateSettings
     optional uint32 BridgeSyncMaxSyncers = 21; // see TUpdateSettings
     // Rolling ds_storage_pools resource-accounting window. Unset or zero selects five minutes.
+    // Nonzero values are clamped to 40–600 seconds for the ten-second sampling cadence.
     optional uint32 DiskTimeWindowSeconds = 22;
 }
 

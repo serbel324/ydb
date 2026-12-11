@@ -10,7 +10,7 @@
 #include <ydb/core/blobstorage/base/blobstorage_events.h>
 #include <ydb/library/lockfree_bucket/light_bucket.h>
 
-#include <library/cpp/time_provider/monotonic.h>
+#include <library/cpp/time_provider/monotonic_provider.h>
 
 #include <atomic>
 #include <concepts>
@@ -368,7 +368,7 @@ public:
     };
 
     // These two operations are serialized by the disk space tracker.
-    void UpdatePDiskParameters(ui32 numOwners, ui32 expectedSlotCount, TMonotonic now);
+    void UpdatePDiskParameters(ui32 numOwners, ui32 expectedSlotCount, IMonotonicTimeProvider& clock);
     TConsumptionSample SampleConsumption(TMonotonic now);
     void PublishBurstCounters();
 

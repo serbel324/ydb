@@ -19,6 +19,22 @@ struct TTestClock final : ITimeProvider {
     }
 };
 
+void UpdatePDiskParametersAt(TBsCostTracker& tracker, ui32 owners, ui32 slots, TMonotonic now) {
+    struct TFixedClock final : IMonotonicTimeProvider {
+        explicit TFixedClock(TMonotonic time)
+            : Time(time)
+        {}
+
+        TMonotonic Now() override {
+            return Time;
+        }
+
+        const TMonotonic Time;
+    };
+    TFixedClock clock(now);
+    tracker.UpdatePDiskParameters(owners, slots, clock);
+}
+
 } // namespace
 
 Y_UNIT_TEST_SUITE(TBlobStorageCostTrackerTest) {
@@ -37,7 +53,7 @@ Y_UNIT_TEST_SUITE(TBlobStorageCostTrackerTest) {
         UNIT_ASSERT(!group->FindCounter("BurstDetector_state"));
         UNIT_ASSERT(!group->FindCounter("BurstDetector_count"));
 
-        tracker.UpdatePDiskParameters(2, 4, TMonotonic::Zero());
+        UpdatePDiskParametersAt(tracker, 2, 4, TMonotonic::Zero());
         tracker.CountRequest(350'000'000); // 200 ms maximum debt at a refill rate of 500 ms/s
         clock->Time = TInstant::Seconds(12);
         tracker.PublishBurstCounters();
@@ -73,7 +89,7 @@ Y_UNIT_TEST_SUITE(TBlobStorageCostTrackerTest) {
         context->CountDefragCost(read);
         context->CountScrubCost(read);
         context->CountCompactionCost(read);
-        context->CostTracker->UpdatePDiskParameters(2, 4, TMonotonic::Zero());
+        UpdatePDiskParametersAt(*context->CostTracker, 2, 4, TMonotonic::Zero());
 
         UNIT_ASSERT(!counters->FindSubgroup("subsystem", "cost"));
         auto advancedCost = counters->FindSubgroup("subsystem", "advancedCost");
@@ -93,9 +109,9 @@ Y_UNIT_TEST_SUITE(TBlobStorageCostTrackerTest) {
         const TIntrusivePtr<NMonitoring::TDynamicCounters> counters = MakeIntrusive<NMonitoring::TDynamicCounters>();
         TBsCostTracker tracker(TBlobStorageGroupType::ErasureNone, NPDisk::DEVICE_TYPE_ROT, counters, {});
         const TIntrusivePtr<NMonitoring::TDynamicCounters> group = counters->FindSubgroup("subsystem", "advancedCost");
-        tracker.UpdatePDiskParameters(2, 0, TMonotonic::Zero());
+        UpdatePDiskParametersAt(tracker, 2, 0, TMonotonic::Zero());
         UNIT_ASSERT(!tracker.SampleConsumption(TMonotonic::Seconds(10)).FairShareNs);
-        tracker.UpdatePDiskParameters(2, 4, TMonotonic::Seconds(10));
+        UpdatePDiskParametersAt(tracker, 2, 4, TMonotonic::Seconds(10));
         UNIT_ASSERT_VALUES_EQUAL(tracker.SampleConsumption(TMonotonic::Seconds(10)).FairShareNs.value(), 0);
         tracker.CountUserCost<TEvBlobStorage::TEvVGet>(9'000'000'000);
         tracker.CountInternalCost<TEvBlobStorage::TEvVPut>(8'000'000'000);
@@ -107,13 +123,13 @@ Y_UNIT_TEST_SUITE(TBlobStorageCostTrackerTest) {
         UNIT_ASSERT_VALUES_EQUAL(sample.FairShareNs.value(), 70'000'000'000);
         UNIT_ASSERT_VALUES_EQUAL(sample.FairShareRemainder, 0);
 
-        tracker.UpdatePDiskParameters(1, 4, TMonotonic::Seconds(290));
+        UpdatePDiskParametersAt(tracker, 1, 4, TMonotonic::Seconds(290));
         UNIT_ASSERT_VALUES_EQUAL(group->FindCounter("DiskTimeAvailableCtr")->Val(), 1'000'000'000);
         UNIT_ASSERT_VALUES_EQUAL(group->FindCounter("DiskTimeFairShareNs")->Val(), 250'000'000);
-        tracker.UpdatePDiskParameters(1, 8, TMonotonic::Seconds(300));
+        UpdatePDiskParametersAt(tracker, 1, 8, TMonotonic::Seconds(300));
         UNIT_ASSERT_VALUES_EQUAL(group->FindCounter("DiskTimeAvailableCtr")->Val(), 1'000'000'000);
         UNIT_ASSERT_VALUES_EQUAL(group->FindCounter("DiskTimeFairShareNs")->Val(), 125'000'000);
-        tracker.UpdatePDiskParameters(1, 0, TMonotonic::Seconds(305));
+        UpdatePDiskParametersAt(tracker, 1, 0, TMonotonic::Seconds(305));
         UNIT_ASSERT_VALUES_EQUAL(group->FindCounter("DiskTimeFairShareNs")->Val(), 125'000'000);
         sample = tracker.SampleConsumption(TMonotonic::Seconds(310));
         // The last 20 seconds contribute 10 s at 250 ms/s and 10 s at 125 ms/s.
@@ -123,7 +139,7 @@ Y_UNIT_TEST_SUITE(TBlobStorageCostTrackerTest) {
     Y_UNIT_TEST(FairShareRetainsTheFractionAcrossSamplesAndRateChanges) {
         const TIntrusivePtr<NMonitoring::TDynamicCounters> counters = MakeIntrusive<NMonitoring::TDynamicCounters>();
         TBsCostTracker tracker(TBlobStorageGroupType::ErasureNone, NPDisk::DEVICE_TYPE_ROT, counters, {});
-        tracker.UpdatePDiskParameters(2, 3, TMonotonic::Zero());
+        UpdatePDiskParametersAt(tracker, 2, 3, TMonotonic::Zero());
         const TBsCostTracker::TConsumptionSample begin = tracker.SampleConsumption(TMonotonic::MicroSeconds(3));
         const TBsCostTracker::TConsumptionSample end = tracker.SampleConsumption(TMonotonic::MicroSeconds(4));
         UNIT_ASSERT_VALUES_EQUAL(begin.FairShareNs.value(), 999);
@@ -134,10 +150,59 @@ Y_UNIT_TEST_SUITE(TBlobStorageCostTrackerTest) {
             + end.FairShareRemainder - begin.FairShareRemainder;
         UNIT_ASSERT_VALUES_EQUAL(intervalMillionths / 1'000'000, 333);
 
-        tracker.UpdatePDiskParameters(1, 4, TMonotonic::MicroSeconds(5));
+        UpdatePDiskParametersAt(tracker, 1, 4, TMonotonic::MicroSeconds(5));
         const TBsCostTracker::TConsumptionSample changed = tracker.SampleConsumption(TMonotonic::MicroSeconds(7));
         UNIT_ASSERT_VALUES_EQUAL(changed.FairShareNs.value(), 2'166);
         UNIT_ASSERT_VALUES_EQUAL(changed.FairShareRemainder, 666'665);
+    }
+
+    Y_UNIT_TEST(FairShareBoundsDelayedGaugePublicationInBothDirections) {
+        struct TPublicationClock final : IMonotonicTimeProvider {
+            TMonotonic Now() override {
+                if (Reads++ == 0) {
+                    UNIT_ASSERT_VALUES_EQUAL(Gauge->Val(), OldRate);
+                    return Before;
+                }
+                UNIT_ASSERT_VALUES_EQUAL(Gauge->Val(), NewRate);
+                return After;
+            }
+
+            NMonitoring::TDynamicCounters::TCounterPtr Gauge;
+            i64 OldRate;
+            i64 NewRate;
+            TMonotonic Before;
+            TMonotonic After;
+            ui32 Reads = 0;
+        };
+        const TIntrusivePtr<NMonitoring::TDynamicCounters> counters = MakeIntrusive<NMonitoring::TDynamicCounters>();
+        TBsCostTracker tracker(TBlobStorageGroupType::ErasureNone, NPDisk::DEVICE_TYPE_ROT, counters, {});
+        constexpr i64 lowRate = 250'000'000;
+        constexpr i64 highRate = 1'000'000'000;
+        const TIntrusivePtr<NMonitoring::TDynamicCounters> group = counters->FindSubgroup("subsystem", "advancedCost");
+        UpdatePDiskParametersAt(tracker, 1, 4, TMonotonic::Zero());
+        TPublicationClock increase;
+        increase.Gauge = group->FindCounter("DiskTimeFairShareNs");
+        increase.OldRate = lowRate;
+        increase.NewRate = highRate;
+        increase.Before = TMonotonic::Seconds(10);
+        increase.After = TMonotonic::Seconds(30);
+        tracker.UpdatePDiskParameters(1, 1, increase);
+        UNIT_ASSERT_VALUES_EQUAL(increase.Reads, 2);
+        const TBsCostTracker::TConsumptionSample up = tracker.SampleConsumption(TMonotonic::Seconds(35));
+        UNIT_ASSERT_VALUES_EQUAL(up.FairShareNs.value(), 30 * lowRate + 5 * highRate);
+
+        TPublicationClock decrease;
+        decrease.Gauge = increase.Gauge;
+        decrease.OldRate = highRate;
+        decrease.NewRate = lowRate;
+        decrease.Before = TMonotonic::Seconds(40);
+        decrease.After = TMonotonic::Seconds(60);
+        tracker.UpdatePDiskParameters(1, 4, decrease);
+        UNIT_ASSERT_VALUES_EQUAL(decrease.Reads, 2);
+        const TBsCostTracker::TConsumptionSample end = tracker.SampleConsumption(TMonotonic::Seconds(70));
+        // The least budget allowed by the gauge observations has the increase at 30
+        // and the decrease at 40. An actual publication anywhere in either bracket adds budget.
+        UNIT_ASSERT_VALUES_EQUAL(end.FairShareNs.value(), 60 * lowRate + 10 * highRate);
     }
 
     Y_UNIT_TEST(LocalPDiskPollsPreserveBurstBoundsAcrossAnExportGap) {
@@ -146,12 +211,12 @@ Y_UNIT_TEST_SUITE(TBlobStorageCostTrackerTest) {
         parameters.TimeProvider = clock;
         const TIntrusivePtr<NMonitoring::TDynamicCounters> counters = MakeIntrusive<NMonitoring::TDynamicCounters>();
         TBsCostTracker tracker(TBlobStorageGroupType::ErasureNone, NPDisk::DEVICE_TYPE_ROT, counters, parameters);
-        tracker.UpdatePDiskParameters(2, 4, TMonotonic::Zero());
+        UpdatePDiskParametersAt(tracker, 2, 4, TMonotonic::Zero());
         tracker.CountRequest(350'000'000);
         // A series of local polls spans an entire wrap of the compact timestamp.
         for (ui64 minute = 20; minute <= 80; minute += 20) {
             clock->Time = TInstant::Minutes(minute);
-            tracker.UpdatePDiskParameters(2, 4, TMonotonic::Minutes(minute));
+            UpdatePDiskParametersAt(tracker, 2, 4, TMonotonic::Minutes(minute));
         }
         const TBsCostTracker::TConsumptionSample sample = tracker.SampleConsumption(TMonotonic::Minutes(80));
         UNIT_ASSERT(sample.Burst);
@@ -162,7 +227,7 @@ Y_UNIT_TEST_SUITE(TBlobStorageCostTrackerTest) {
     Y_UNIT_TEST(OverflowInvalidatesOnlyTheAffectedTotal) {
         const TIntrusivePtr<NMonitoring::TDynamicCounters> counters = MakeIntrusive<NMonitoring::TDynamicCounters>();
         TBsCostTracker tracker(TBlobStorageGroupType::ErasureNone, NPDisk::DEVICE_TYPE_ROT, counters, {});
-        tracker.UpdatePDiskParameters(1, 1, TMonotonic::Zero());
+        UpdatePDiskParametersAt(tracker, 1, 1, TMonotonic::Zero());
         tracker.CountRequest(std::numeric_limits<ui64>::max());
         UNIT_ASSERT_VALUES_EQUAL(tracker.SampleConsumption(TMonotonic::Seconds(1)).ModeledCostNs.value(),
             std::numeric_limits<ui64>::max());

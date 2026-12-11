@@ -169,8 +169,17 @@ TLockFreeLightBucket::TClaimedInterval TLockFreeLightBucket::Update(TState& stor
 }
 
 void TLockFreeLightBucket::Publish(const TClaimedInterval& interval) {
+    if (!interval.RedNs && !interval.GreenNs) {
+        return;
+    }
+    // Keep the full-width end tick even with compact bucket state. An earlier writer
+    // can publish after a later one, so only advance the high-water mark.
+    ui64 latest = LatestPublishedTick.load(std::memory_order_relaxed);
+    while (latest < interval.PollTick && !LatestPublishedTick.compare_exchange_weak(latest, interval.PollTick,
+            std::memory_order_relaxed, std::memory_order_relaxed)) {
+    }
     // Publication can lag the state CAS. Each RMW extends the release sequence of the
-    // earlier contributions to that counter, including their writers' bucket clock reads.
+    // earlier contributions, including their updates to LatestPublishedTick.
     if (interval.RedNs > 0) {
         RedNs.fetch_add(interval.RedNs, std::memory_order_release);
     }
@@ -228,13 +237,18 @@ bool TLockFreeLightBucket::RecordBoundsPoll(ui64 pollTick, ui64 end) {
 }
 
 std::optional<TLockFreeLightBucket::TRedTimeBounds> TLockFreeLightBucket::SampleRedTimeBounds() {
-    const ui64 pollTick = TakeAndGetTick(0);
-    // Acquire both totals before reading the clock. Every contributing writer's clock read
-    // then happens before end, including writers that overtook this sampler's own poll.
+    return FinishRedTimeSample(TakeAndGetTick(0));
+}
+
+std::optional<TLockFreeLightBucket::TRedTimeBounds> TLockFreeLightBucket::FinishRedTimeSample(ui64 pollTick) {
+    // Acquiring the totals makes each contribution's end tick visible in the high-water
+    // mark. Read the clock last and reject it if it predates any of those contributions.
     const ui64 red = RedNs.load(std::memory_order_acquire);
     const ui64 green = GreenNs.load(std::memory_order_acquire);
+    const ui64 latestPublished = LatestPublishedTick.load(std::memory_order_relaxed);
     const ui64 end = NowTicks();
-    if (!RecordBoundsPoll(pollTick, end)) {
+    if (end < latestPublished || !RecordBoundsPoll(pollTick, end)) {
+        LastBoundsTick.reset();
         return std::nullopt;
     }
     ui64 elapsedNs = end - InitialTick;

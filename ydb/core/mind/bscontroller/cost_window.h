@@ -9,6 +9,11 @@
 #include <optional>
 #include <set>
 
+class ITimeProvider;
+namespace NMonotonic {
+    class IMonotonicTimeProvider;
+}
+
 namespace NKikimrBlobStorage {
     class TVDiskConsumptionSample;
 }
@@ -19,6 +24,15 @@ namespace NKikimr::NBsController {
     public:
         static constexpr TDuration DefaultWindow = TDuration::Minutes(5);
         static constexpr TDuration RoundInterval = TDuration::Seconds(10);
+        // Leave room for two interior replies even if a round starts a system-view tick late.
+        static constexpr TDuration MinWindow = TDuration::Seconds(40);
+        static constexpr TDuration MaxWindow = TDuration::Minutes(10);
+
+        struct TWindowEnd {
+            TMonotonic Earliest;
+            TMonotonic Latest;
+            TInstant Utc;
+        };
 
         struct TBounds {
             std::optional<ui64> ChargedNs;
@@ -27,10 +41,12 @@ namespace NKikimr::NBsController {
         };
 
         void SetWindow(TDuration window);
+        TDuration GetWindow() const;
         // Call after each committed membership change, including creation of an empty pool.
         void SetPool(TBoxStoragePoolId poolId, const std::set<TVSlotId>& slots, TMonotonic now);
         void RemovePool(TBoxStoragePoolId poolId);
-        void OpenRound(ui64 round, TMonotonic opened);
+        static TWindowEnd ReadWindowEnd(NMonotonic::IMonotonicTimeProvider& monotonic, ITimeProvider& utc);
+        void OpenRound(ui64 round, TWindowEnd end);
         // The controller verifies the epoch, sender and VDisk identity before accepting a reply.
         void AddSample(const TVSlotId& slotId, TMonotonic received, const NKikimrBlobStorage::TVDiskConsumptionSample& sample);
         TBounds GetBounds(TBoxStoragePoolId poolId) const;
@@ -64,12 +80,12 @@ namespace NKikimr::NBsController {
 
         TDuration Window = DefaultWindow;
         ui64 Round = 0;
-        TMonotonic Opened;
+        TWindowEnd End;
         std::map<TBoxStoragePoolId, TPool> Pools;
         std::map<TVSlotId, TSlot> Slots;
 
         void TrimHistory(TSlot& slot);
-        TBounds SlotBounds(const TSlot& slot, TMonotonic start) const;
+        TBounds SlotBounds(const TSlot& slot, TMonotonic earliestStart, TMonotonic latestStart) const;
         static std::optional<ui64> IntegralDelta(const TIntegral& early, const TIntegral& late);
     };
 

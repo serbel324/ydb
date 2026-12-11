@@ -586,8 +586,8 @@ void CopyInfo(TDstMap& dst, TDeletedSet& deleted, const TSrcMap& src, TChangedSe
 }
 
 void TBlobStorageController::UpdateSystemViews() {
+    AdvanceDiskTimeWindow();
     const TMonotonic now = TActivationContext::Monotonic();
-    AdvanceDiskTimeWindow(now);
     const TDuration expiration = TDuration::Seconds(15);
     for (auto& [key, value] : VSlots) {
         if (!value->VDiskStatus && value->VDiskStatusTimestamp + expiration <= now) {

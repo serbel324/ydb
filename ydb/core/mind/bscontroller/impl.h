@@ -1987,7 +1987,7 @@ private:
     std::map<TNodeId, TActorId> DiskTimeRoundSessions;
 
     void RefreshDiskTimeMembers(const TBoxStoragePoolId& poolId, TMonotonic now);
-    void AdvanceDiskTimeWindow(TMonotonic now);
+    void AdvanceDiskTimeWindow();
     void ReceiveDiskTimeSamples(const TEvBlobStorage::TEvControllerUpdateDiskStatus::TPtr& ev);
 
     struct TValidateConfigUpdatesParameters {

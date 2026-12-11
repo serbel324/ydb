@@ -17,6 +17,14 @@ struct TLockFreeLightBucketTestPeer {
         whileUnpublished();
         bucket.Publish(interval);
     }
+
+    template<class TObserver>
+    static std::optional<TLockFreeLightBucket::TRedTimeBounds> SampleWithAfterPoll(
+            TLockFreeLightBucket& bucket, TObserver afterPoll) {
+        const ui64 pollTick = bucket.TakeAndGetTick(0);
+        afterPoll();
+        return bucket.FinishRedTimeSample(pollTick);
+    }
 };
 
 namespace {
@@ -69,12 +77,13 @@ Y_UNIT_TEST_SUITE(TLockFreeLightBucketTest) {
     Y_UNIT_TEST(RedBoundsIncludeAWriterOvertakingTheSampler) {
         // Run a writer on the final clock read, after the sampler has loaded the counters.
         struct TWriterClock final : ITimeProvider {
-            ui32 ReadsUntilWriter = 0;
+            bool RunWriter = false;
             TInstant Time = TInstant::Seconds(10);
             TLockFreeLightBucket* Bucket = nullptr;
 
             TInstant Now() override {
-                if (ReadsUntilWriter && --ReadsUntilWriter == 0) {
+                if (RunWriter) {
+                    RunWriter = false;
                     Time += TDuration::Seconds(1);
                     Bucket->Take(1);
                 }
@@ -86,8 +95,10 @@ Y_UNIT_TEST_SUITE(TLockFreeLightBucketTest) {
         clock->Bucket = &bucket;
         bucket.Take(1);
         clock->Time += TDuration::Seconds(1);
-        clock->ReadsUntilWriter = 2;
-        std::optional<TLockFreeLightBucket::TRedTimeBounds> bounds = bucket.SampleRedTimeBounds();
+        std::optional<TLockFreeLightBucket::TRedTimeBounds> bounds =
+            TLockFreeLightBucketTestPeer::SampleWithAfterPoll(bucket, [&] {
+                clock->RunWriter = true;
+            });
         UNIT_ASSERT(bounds);
         UNIT_ASSERT_VALUES_EQUAL(bounds->LowerNs, Second);
         UNIT_ASSERT_VALUES_EQUAL(bounds->UpperNs, 2 * Second);
@@ -95,6 +106,22 @@ Y_UNIT_TEST_SUITE(TLockFreeLightBucketTest) {
         UNIT_ASSERT(bounds);
         UNIT_ASSERT_VALUES_EQUAL(bounds->LowerNs, 2 * Second);
         UNIT_ASSERT_VALUES_EQUAL(bounds->UpperNs, 2 * Second);
+    }
+
+    Y_UNIT_TEST(RedBoundsRejectClockBehindPublishedWriter) {
+        const TIntrusivePtr<TTestClock> clock = MakeIntrusive<TTestClock>();
+        TLockFreeLightBucket bucket(0, 1'000, clock);
+        bucket.Take(10'000);
+        clock->SetTimeNs(10 * Second);
+        TLockFreeLightBucketTestPeer::TakeWithDelayedPublication(bucket, 0, [&] {
+            // Ten seconds of red are still pending when the later writer publishes green.
+            clock->SetTimeNs(20 * Second);
+            bucket.Take(0);
+            clock->SetTimeNs(15 * Second);
+            UNIT_ASSERT(!bucket.SampleRedTimeBounds());
+        });
+        clock->SetTimeNs(21 * Second);
+        UNIT_ASSERT(!bucket.SampleRedTimeBounds());
     }
 
     Y_UNIT_TEST(DelayedGreenPublicationCanLowerTheNextUpperBound) {

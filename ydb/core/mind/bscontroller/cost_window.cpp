@@ -2,6 +2,10 @@
 
 #include <ydb/core/protos/blobstorage.pb.h>
 
+#include <library/cpp/time_provider/monotonic_provider.h>
+#include <library/cpp/time_provider/time_provider.h>
+
+#include <algorithm>
 #include <limits>
 
 namespace NKikimr::NBsController {
@@ -18,6 +22,11 @@ namespace NKikimr::NBsController {
     } // anonymous namespace
 
     void TStoragePoolCostWindow::SetWindow(TDuration window) {
+        if (window) {
+            window = std::clamp(window, MinWindow, MaxWindow);
+        } else {
+            window = DefaultWindow;
+        }
         if (Window == window) {
             return;
         }
@@ -25,6 +34,10 @@ namespace NKikimr::NBsController {
         for (auto& [slotId, slot] : Slots) {
             TrimHistory(slot);
         }
+    }
+
+    TDuration TStoragePoolCostWindow::GetWindow() const {
+        return Window;
     }
 
     void TStoragePoolCostWindow::SetPool(TBoxStoragePoolId poolId, const std::set<TVSlotId>& slots, TMonotonic now) {
@@ -54,19 +67,26 @@ namespace NKikimr::NBsController {
         }
     }
 
-    void TStoragePoolCostWindow::OpenRound(ui64 round, TMonotonic opened) {
-        if (round <= Round || opened < Opened) {
+    TStoragePoolCostWindow::TWindowEnd TStoragePoolCostWindow::ReadWindowEnd(
+            NMonotonic::IMonotonicTimeProvider& monotonic, ITimeProvider& utc) {
+        const TMonotonic earliest = monotonic.Now();
+        const TInstant label = utc.Now();
+        return {earliest, monotonic.Now(), label};
+    }
+
+    void TStoragePoolCostWindow::OpenRound(ui64 round, TWindowEnd end) {
+        if (round <= Round || end.Earliest < End.Latest || end.Latest < end.Earliest) {
             return;
         }
         Round = round;
-        Opened = opened;
+        End = end;
         for (auto& [slotId, slot] : Slots) {
             TrimHistory(slot);
         }
     }
 
     void TStoragePoolCostWindow::TrimHistory(TSlot& slot) {
-        const TMonotonic start = Opened - Window;
+        const TMonotonic start = End.Earliest - Window;
         // A round can straddle the start, so its predecessor may be the nearest outer baseline.
         // Older readings would charge work from a preceding outage to the current window.
         const TMonotonic oldest = start - RoundInterval - RoundInterval;
@@ -83,7 +103,7 @@ namespace NKikimr::NBsController {
 
     void TStoragePoolCostWindow::AddSample(const TVSlotId& slotId, TMonotonic received,
             const NKikimrBlobStorage::TVDiskConsumptionSample& sample) {
-        if (!Round || sample.GetRound() != Round || received < Opened || !sample.GetTrackerIncarnation()) {
+        if (!Round || sample.GetRound() != Round || received < End.Latest || !sample.GetTrackerIncarnation()) {
             return;
         }
         const auto it = Slots.find(slotId);
@@ -91,7 +111,7 @@ namespace NKikimr::NBsController {
             return;
         }
         TSlot& slot = it->second;
-        TSample point{Opened, received, sample.GetTrackerIncarnation(), {}, {}, {}, {}};
+        TSample point{End.Latest, received, sample.GetTrackerIncarnation(), {}, {}, {}, {}};
         if (sample.HasModeledCostNs()) {
             point.Charged = sample.GetModeledCostNs();
         }
@@ -121,7 +141,8 @@ namespace NKikimr::NBsController {
         return delta;
     }
 
-    TStoragePoolCostWindow::TBounds TStoragePoolCostWindow::SlotBounds(const TSlot& slot, TMonotonic start) const {
+    TStoragePoolCostWindow::TBounds TStoragePoolCostWindow::SlotBounds(const TSlot& slot,
+            TMonotonic earliestStart, TMonotonic latestStart) const {
         TBounds bounds;
         ui64 incarnation = 0;
         const TSample* early = nullptr;
@@ -132,10 +153,10 @@ namespace NKikimr::NBsController {
                 early = nullptr;
                 firstInterior = nullptr;
             }
-            if (point.Received <= start) {
+            if (point.Received <= earliestStart) {
                 early = &point;
             }
-            if (point.Opened >= start && point.Received <= Opened && point.Available) {
+            if (point.Opened >= latestStart && point.Received <= End.Earliest && point.Available) {
                 if (firstInterior) {
                     const std::optional<ui64> delta = IntegralDelta(*firstInterior, *point.Available);
                     if (delta && (!bounds.AvailableNs || *delta > *bounds.AvailableNs)) {
@@ -147,7 +168,7 @@ namespace NKikimr::NBsController {
             }
         }
         if (early && slot.LastRound == Round) {
-            // The late reading follows the opening of the round at the window end.
+            // The late request was sent after the UTC read.
             // Its burst upper includes intervals whose red/green writers are still pending.
             const TSample& late = slot.History.back();
             if (late.Charged && early->Charged && *late.Charged >= *early->Charged) {
@@ -162,17 +183,20 @@ namespace NKikimr::NBsController {
 
     TStoragePoolCostWindow::TBounds TStoragePoolCostWindow::GetBounds(TBoxStoragePoolId poolId) const {
         const auto it = Pools.find(poolId);
-        if (!Round || !Window || it == Pools.end() || Opened - it->second.MembershipSince < Window) {
+        if (!Round || it == Pools.end() || End.Earliest - it->second.MembershipSince < Window) {
             return {};
         }
-        const TMonotonic start = Opened - Window;
+        // The advertised window is elapsed time anchored at the UTC read. Upper bounds
+        // cover the union of possible windows; the lower bound uses their intersection.
+        const TMonotonic earliestStart = End.Earliest - Window;
+        const TMonotonic latestStart = End.Latest - Window;
         TBounds total{0, 0, 0};
         for (const TVSlotId& slotId : it->second.Slots) {
             const auto slot = Slots.find(slotId);
             if (slot == Slots.end() || slot->second.PoolId != poolId) {
                 return {};
             }
-            const TBounds term = SlotBounds(slot->second, start);
+            const TBounds term = SlotBounds(slot->second, earliestStart, latestStart);
             AddBound(total.ChargedNs, term.ChargedNs);
             AddBound(total.BurstRedNs, term.BurstRedNs);
             AddBound(total.AvailableNs, term.AvailableNs);

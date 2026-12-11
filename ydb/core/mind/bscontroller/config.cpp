@@ -894,8 +894,11 @@ namespace NKikimr::NBsController {
             HasDataCenterPolicy |= state.DataCenterStates.Changed();
             state.Commit();
             // Apply each committed transition, even if a group moves away and back between sampling rounds.
-            for (const TBoxStoragePoolId& poolId : changedPoolMembers) {
-                RefreshDiskTimeMembers(poolId, now);
+            if (!changedPoolMembers.empty()) {
+                const TMonotonic membershipSince = AppData()->MonotonicTimeProvider->Now();
+                for (const TBoxStoragePoolId& poolId : changedPoolMembers) {
+                    RefreshDiskTimeMembers(poolId, membershipSince);
+                }
             }
             ValidateInternalState();
 

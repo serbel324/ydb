@@ -89,20 +89,18 @@ void TBlobStorageController::RefreshDiskTimeMembers(const TBoxStoragePoolId& poo
     DiskTimeWindow.SetPool(poolId, slots, now);
 }
 
-void TBlobStorageController::AdvanceDiskTimeWindow(TMonotonic now) {
-    if (DiskTimeRound && now < DiskTimeRoundDeadline) {
+void TBlobStorageController::AdvanceDiskTimeWindow() {
+    IMonotonicTimeProvider& clock = *AppData()->MonotonicTimeProvider;
+    if (DiskTimeRound && clock.Now() < DiskTimeRoundDeadline) {
         return;
     }
-    const TInstant openedAtUtc = TActivationContext::Now();
-    TDuration window = TStoragePoolCostWindow::DefaultWindow;
+    TDuration window;
     if (StorageConfig) {
         const auto& settings = StorageConfig->GetBlobStorageConfig().GetBscSettings();
-        if (settings.GetDiskTimeWindowSeconds()) {
-            window = TDuration::Seconds(settings.GetDiskTimeWindowSeconds());
-        }
+        window = TDuration::Seconds(settings.GetDiskTimeWindowSeconds());
     }
-    PublishedDiskTimeWindowDuration = window;
     DiskTimeWindow.SetWindow(window);
+    PublishedDiskTimeWindowDuration = DiskTimeWindow.GetWindow();
     if (DiskTimeRound) {
         // Finalize even on complete node silence. Each bound has its own coverage requirements.
         PublishedDiskTimeWindowEnd = DiskTimeRoundStartUtc;
@@ -110,16 +108,19 @@ void TBlobStorageController::AdvanceDiskTimeWindow(TMonotonic now) {
             PublishedDiskTimeBounds[poolId] = DiskTimeWindow.GetBounds(poolId);
             SysViewChangedStoragePools.insert(poolId);
         }
-    } else {
-        PublishedDiskTimeWindowEnd = openedAtUtc;
+    }
+
+    const TStoragePoolCostWindow::TWindowEnd end = TStoragePoolCostWindow::ReadWindowEnd(clock, *TAppData::TimeProvider);
+    if (!DiskTimeRound) {
+        PublishedDiskTimeWindowEnd = end.Utc;
         for (const auto& [poolId, pool] : StoragePools) {
-            RefreshDiskTimeMembers(poolId, now);
+            RefreshDiskTimeMembers(poolId, end.Latest);
         }
     }
 
-    DiskTimeRoundStartUtc = openedAtUtc;
-    DiskTimeRoundDeadline = now + TStoragePoolCostWindow::RoundInterval;
-    DiskTimeWindow.OpenRound(++DiskTimeRound, now);
+    DiskTimeRoundStartUtc = end.Utc;
+    DiskTimeRoundDeadline = end.Latest + TStoragePoolCostWindow::RoundInterval;
+    DiskTimeWindow.OpenRound(++DiskTimeRound, end);
     DiskTimeRoundSessions.clear();
     // Compute-only nodes and nodes serving only static groups have no storage-pool slots.
     for (auto it = VSlots.begin(); it != VSlots.end();) {
@@ -140,7 +141,7 @@ void TBlobStorageController::AdvanceDiskTimeWindow(TMonotonic now) {
 void TBlobStorageController::ReceiveDiskTimeSamples(const TEvBlobStorage::TEvControllerUpdateDiskStatus::TPtr& ev) {
     const TNodeId nodeId = ev->Sender.NodeId();
     const auto session = DiskTimeRoundSessions.find(nodeId);
-    const TMonotonic received = TActivationContext::Monotonic();
+    const TMonotonic received = AppData()->MonotonicTimeProvider->Now();
     if (received >= DiskTimeRoundDeadline || session == DiskTimeRoundSessions.end() || session->second != ev->Recipient) {
         return;
     }

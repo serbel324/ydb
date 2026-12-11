@@ -112,7 +112,7 @@ namespace NKikimr {
 
             if (msg->NumOwners > 0 && VCtx->CostTracker) {
                 VCtx->CostTracker->UpdatePDiskParameters(msg->NumOwners, msg->ExpectedSlotCount,
-                    TActivationContext::Monotonic());
+                    *AppData()->MonotonicTimeProvider);
             }
 
             Become(&TThis::WaitFunc);
@@ -125,7 +125,7 @@ namespace NKikimr {
             }
             // Sampling and fair-share rate changes are ordered in this actor's mailbox.
             const TBsCostTracker::TConsumptionSample values = VCtx->CostTracker->SampleConsumption(
-                TActivationContext::Monotonic());
+                AppData()->MonotonicTimeProvider->Now());
             auto& sample = ev->Get()->Sample;
             if (values.ModeledCostNs) {
                 sample.SetModeledCostNs(*values.ModeledCostNs);

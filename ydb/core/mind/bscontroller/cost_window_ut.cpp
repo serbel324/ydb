@@ -2,6 +2,8 @@
 
 #include <ydb/core/protos/blobstorage.pb.h>
 #include <library/cpp/testing/unittest/registar.h>
+#include <library/cpp/time_provider/monotonic_provider.h>
+#include <library/cpp/time_provider/time_provider.h>
 
 #include <limits>
 
@@ -14,6 +16,11 @@ namespace NKikimr::NBsController {
         const TBoxStoragePoolId Destination{1, 2};
         const TVSlotId Primary{1, 2, 3};
         const TVSlotId Donor{1, 2, 4};
+
+        TStoragePoolCostWindow::TWindowEnd EndAt(ui64 seconds) {
+            const TMonotonic now = TMonotonic::Seconds(seconds);
+            return {now, now, TInstant::Seconds(seconds)};
+        }
 
         TReading Reading(ui64 value, ui64 incarnation = 1) {
             TReading reading;
@@ -36,7 +43,7 @@ namespace NKikimr::NBsController {
             }
 
             void Open(ui64 seconds) {
-                Window.OpenRound(++Round, TMonotonic::Seconds(seconds));
+                Window.OpenRound(++Round, EndAt(seconds));
             }
 
             void Reply(ui64 seconds, TReading reading, const TVSlotId& slotId = Primary) {
@@ -187,8 +194,67 @@ namespace NKikimr::NBsController {
             fixture.Reply(101, Reading(100));
             fixture.Check(60, 60, std::nullopt);
             // Configuration can change before publishing an already sampled round.
-            fixture.Window.SetWindow(TDuration::Seconds(20));
-            fixture.Check(std::nullopt, std::nullopt, std::nullopt);
+            fixture.Window.SetWindow(TDuration::Seconds(40));
+            fixture.Check(50, 50, std::nullopt);
+        }
+
+        Y_UNIT_TEST(ConfigurationClampsDurationAndMinimumHasTwoInteriorSamples) {
+            TFixture fixture;
+            fixture.Window.SetWindow(TDuration::Days(1));
+            UNIT_ASSERT_VALUES_EQUAL(fixture.Window.GetWindow(), TDuration::Minutes(10));
+            fixture.Window.SetWindow(TDuration::Zero());
+            UNIT_ASSERT_VALUES_EQUAL(fixture.Window.GetWindow(), TDuration::Minutes(5));
+            fixture.Window.SetWindow(TDuration::Seconds(5));
+            UNIT_ASSERT_VALUES_EQUAL(fixture.Window.GetWindow(), TDuration::Seconds(40));
+            for (ui64 opened = 0; opened <= 60; opened += 15) {
+                fixture.Open(opened);
+                fixture.Reply(opened + 3, Reading(opened));
+            }
+            fixture.Check(45, 45, 15);
+        }
+
+        Y_UNIT_TEST(SlowUtcReadNarrowsTheInteriorAndWidensTheOuterBrackets) {
+            struct TMonoClock final : IMonotonicTimeProvider {
+                TMonotonic Time = TMonotonic::Seconds(600);
+
+                TMonotonic Now() override {
+                    return Time;
+                }
+            };
+            struct TDelayedUtcClock final : ITimeProvider {
+                explicit TDelayedUtcClock(TMonoClock& clock)
+                    : Clock(clock)
+                {}
+
+                TInstant Now() override {
+                    Clock.Time += TDuration::Seconds(30);
+                    return TInstant::Seconds(630);
+                }
+
+                TMonoClock& Clock;
+            };
+            TMonoClock monotonic;
+            TDelayedUtcClock utc(monotonic);
+            TFixture fixture;
+            fixture.Window.SetWindow(TDuration::Minutes(5));
+            fixture.Open(300);
+            fixture.Reply(300, Reading(0));
+            fixture.Open(310);
+            fixture.Reply(310, Reading(10'000'000'000));
+            fixture.Open(330);
+            fixture.Reply(330, Reading(30'000'000'000));
+            fixture.Open(590);
+            fixture.Reply(590, Reading(95'000'000'000));
+
+            const TStoragePoolCostWindow::TWindowEnd end = TStoragePoolCostWindow::ReadWindowEnd(monotonic, utc);
+            UNIT_ASSERT_VALUES_EQUAL(end.Utc, TInstant::Seconds(630));
+            fixture.Window.OpenRound(++fixture.Round, end);
+            fixture.Reply(629, Reading(104'750'000'000)); // before the request
+            // Fair share fell from 1 to 0.25 disk seconds/s at 330. Only [330, 590]
+            // is measured inside every possible window. The actual [330, 630] budget is 75 s.
+            fixture.Check(std::nullopt, std::nullopt, 65'000'000'000);
+            fixture.Reply(631, Reading(105'250'000'000));
+            fixture.Check(105'250'000'000, 105'250'000'000, 65'000'000'000);
         }
 
         Y_UNIT_TEST(IncarnationChange) {
@@ -259,16 +325,16 @@ namespace NKikimr::NBsController {
         Y_UNIT_TEST(EmptyPoolAndControllerRestart) {
             TStoragePoolCostWindow window;
             window.SetPool(Pool, {}, TMonotonic::Seconds(10));
-            window.OpenRound(1, TMonotonic::Seconds(309));
+            window.OpenRound(1, EndAt(309));
             UNIT_ASSERT(!window.GetBounds(Pool).ChargedNs);
-            window.OpenRound(2, TMonotonic::Seconds(310));
+            window.OpenRound(2, EndAt(310));
             UNIT_ASSERT_VALUES_EQUAL(*window.GetBounds(Pool).ChargedNs, 0);
             window.RemovePool(Pool);
             UNIT_ASSERT(!window.GetBounds(Pool).ChargedNs);
 
             TStoragePoolCostWindow restored;
             restored.SetPool(Pool, {Primary}, TMonotonic::Seconds(400));
-            restored.OpenRound(1, TMonotonic::Seconds(700));
+            restored.OpenRound(1, EndAt(700));
             TReading replay = Reading(100);
             replay.SetRound(1);
             restored.AddSample(Primary, TMonotonic::Seconds(701), replay);
