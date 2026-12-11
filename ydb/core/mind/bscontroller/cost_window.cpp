@@ -11,6 +11,16 @@
 namespace NKikimr::NBsController {
     namespace {
 
+        // A 10-second round can open one 5-second system-view tick late. Allow two
+        // such gaps at the window start and one 10-second reply deadline.
+        constexpr TDuration HistoryPadding = TDuration::Seconds(40);
+        constexpr TDuration ClockPrecision = TDuration::MicroSeconds(1);
+
+        ui64 MaxSamples(TDuration window) {
+            return (window + HistoryPadding).MicroSeconds() /
+                TStoragePoolCostWindow::RoundInterval.MicroSeconds() + 1;
+        }
+
         void AddBound(std::optional<ui64>& total, const std::optional<ui64>& term) {
             if (!total || !term || *term > std::numeric_limits<ui64>::max() - *total) {
                 total.reset();
@@ -31,6 +41,7 @@ namespace NKikimr::NBsController {
             return;
         }
         Window = window;
+        UpdateWindowStart();
         for (auto& [slotId, slot] : Slots) {
             TrimHistory(slot);
         }
@@ -74,29 +85,78 @@ namespace NKikimr::NBsController {
         return {earliest, monotonic.Now(), label};
     }
 
+    std::optional<TStoragePoolCostWindow::TMonotonicBracket> TStoragePoolCostWindow::ContinueClock(TWindowEnd next) const {
+        if (!Round || next.Latest < next.Earliest || next.Earliest < End.Latest || next.Utc < End.Utc) {
+            return std::nullopt;
+        }
+        // Carry the clock correspondence across the epoch. A delayed read can
+        // admit many offsets without invalidating the tighter earlier observations.
+        const TDuration elapsed = next.Utc - End.Utc;
+        const TMonotonic earliest = std::max(ContinuousClockBracket.Earliest + elapsed, next.Earliest - ClockPrecision);
+        const TMonotonic latest = std::min(ContinuousClockBracket.Latest + elapsed, next.Latest + ClockPrecision);
+        if (earliest > latest) {
+            return std::nullopt;
+        }
+        return TMonotonicBracket{earliest, latest};
+    }
+
+    bool TStoragePoolCostWindow::IsClockContinuousThrough(TWindowEnd next) const {
+        return ContinueClock(next).has_value();
+    }
+
     void TStoragePoolCostWindow::OpenRound(ui64 round, TWindowEnd end) {
         if (round <= Round || end.Earliest < End.Latest || end.Latest < end.Earliest) {
             return;
         }
+        if (const std::optional<TMonotonicBracket> continuous = ContinueClock(end)) {
+            ContinuousClockBracket = *continuous;
+        } else {
+            if (Round && end.Utc < End.Utc + (end.Earliest - ContinuousClockBracket.Latest)) {
+                // A rewind can repeat UTC labels that belonged to the old clock
+                // epoch. Allow for how far UTC could have advanced before the rewind.
+                PreviousUtcUpper = std::max(PreviousUtcUpper, End.Utc + (end.Latest - ContinuousClockBracket.Earliest));
+            }
+            ClockHistory.clear();
+            // Both clocks report microseconds. Allow a tick for rounding at each read.
+            ContinuousClockBracket = {end.Earliest - ClockPrecision, end.Latest + ClockPrecision};
+        }
         Round = round;
         End = end;
+        ClockHistory.push_back(end);
+        if (ClockHistory.size() > MaxSamples(MaxWindow)) {
+            ClockHistory.pop_front();
+        }
+        UpdateWindowStart();
         for (auto& [slotId, slot] : Slots) {
             TrimHistory(slot);
         }
     }
 
-    void TStoragePoolCostWindow::TrimHistory(TSlot& slot) {
-        const TMonotonic start = End.Earliest - Window;
-        // A round can straddle the start, so its predecessor may be the nearest outer baseline.
-        // Older readings would charge work from a preceding outage to the current window.
-        const TMonotonic oldest = start - RoundInterval - RoundInterval;
-        while (!slot.History.empty() && slot.History.front().Opened < oldest) {
-            slot.History.pop_front();
+    void TStoragePoolCostWindow::UpdateWindowStart() {
+        Start.reset();
+        if (ClockHistory.empty() || End.Utc < TInstant::Zero() + Window) {
+            return;
         }
-        // Keep only the closest pre-window reading, and cap history if extra rounds open unusually fast.
-        const ui64 maxSamples = Window.MicroSeconds() / RoundInterval.MicroSeconds() + 3;
-        while (slot.History.size() > 1 &&
-                (slot.History[1].Received <= start || slot.History.size() > maxSamples)) {
+        const TInstant target = End.Utc - Window;
+        if (target < ClockHistory.front().Utc || target < PreviousUtcUpper) {
+            return;
+        }
+        // Locate the advertised UTC start using actual reads in this clock epoch.
+        // The end's monotonic bracket alone does not establish a UTC start.
+        const auto next = std::lower_bound(ClockHistory.begin(), ClockHistory.end(), target,
+            [](const TWindowEnd& observation, TInstant utc) { return observation.Utc < utc; });
+        if (next->Utc == target) {
+            Start = TMonotonicBracket{next->Earliest, next->Latest};
+        } else {
+            Start = TMonotonicBracket{(next - 1)->Earliest, next->Latest};
+        }
+    }
+
+    void TStoragePoolCostWindow::TrimHistory(TSlot& slot) {
+        // Limit pre-window charges after an outage, as well as history size.
+        const TMonotonic oldest = End.Earliest - Window - HistoryPadding;
+        const ui64 maxSamples = MaxSamples(Window);
+        while (!slot.History.empty() && (slot.History.front().Opened < oldest || slot.History.size() > maxSamples)) {
             slot.History.pop_front();
         }
     }
@@ -142,7 +202,7 @@ namespace NKikimr::NBsController {
     }
 
     TStoragePoolCostWindow::TBounds TStoragePoolCostWindow::SlotBounds(const TSlot& slot,
-            TMonotonic earliestStart, TMonotonic latestStart) const {
+            const TMonotonicBracket& start) const {
         TBounds bounds;
         ui64 incarnation = 0;
         const TSample* early = nullptr;
@@ -153,10 +213,10 @@ namespace NKikimr::NBsController {
                 early = nullptr;
                 firstInterior = nullptr;
             }
-            if (point.Received <= earliestStart) {
+            if (point.Received <= start.Earliest) {
                 early = &point;
             }
-            if (point.Opened >= latestStart && point.Received <= End.Earliest && point.Available) {
+            if (point.Opened >= start.Latest && point.Received <= End.Earliest && point.Available) {
                 if (firstInterior) {
                     const std::optional<ui64> delta = IntegralDelta(*firstInterior, *point.Available);
                     if (delta && (!bounds.AvailableNs || *delta > *bounds.AvailableNs)) {
@@ -183,20 +243,16 @@ namespace NKikimr::NBsController {
 
     TStoragePoolCostWindow::TBounds TStoragePoolCostWindow::GetBounds(TBoxStoragePoolId poolId) const {
         const auto it = Pools.find(poolId);
-        if (!Round || it == Pools.end() || End.Earliest - it->second.MembershipSince < Window) {
+        if (!Start || it == Pools.end() || it->second.MembershipSince > Start->Earliest) {
             return {};
         }
-        // The advertised window is elapsed time anchored at the UTC read. Upper bounds
-        // cover the union of possible windows; the lower bound uses their intersection.
-        const TMonotonic earliestStart = End.Earliest - Window;
-        const TMonotonic latestStart = End.Latest - Window;
         TBounds total{0, 0, 0};
         for (const TVSlotId& slotId : it->second.Slots) {
             const auto slot = Slots.find(slotId);
             if (slot == Slots.end() || slot->second.PoolId != poolId) {
                 return {};
             }
-            const TBounds term = SlotBounds(slot->second, earliestStart, latestStart);
+            const TBounds term = SlotBounds(slot->second, *Start);
             AddBound(total.ChargedNs, term.ChargedNs);
             AddBound(total.BurstRedNs, term.BurstRedNs);
             AddBound(total.AvailableNs, term.AvailableNs);

@@ -46,6 +46,7 @@ namespace NKikimr::NBsController {
         void SetPool(TBoxStoragePoolId poolId, const std::set<TVSlotId>& slots, TMonotonic now);
         void RemovePool(TBoxStoragePoolId poolId);
         static TWindowEnd ReadWindowEnd(NMonotonic::IMonotonicTimeProvider& monotonic, ITimeProvider& utc);
+        bool IsClockContinuousThrough(TWindowEnd next) const;
         void OpenRound(ui64 round, TWindowEnd end);
         // The controller verifies the epoch, sender and VDisk identity before accepting a reply.
         void AddSample(const TVSlotId& slotId, TMonotonic received, const NKikimrBlobStorage::TVDiskConsumptionSample& sample);
@@ -78,14 +79,25 @@ namespace NKikimr::NBsController {
             std::set<TVSlotId> Slots;
         };
 
+        struct TMonotonicBracket {
+            TMonotonic Earliest;
+            TMonotonic Latest;
+        };
+
         TDuration Window = DefaultWindow;
         ui64 Round = 0;
         TWindowEnd End;
+        TMonotonicBracket ContinuousClockBracket;
+        std::deque<TWindowEnd> ClockHistory;
+        TInstant PreviousUtcUpper;
+        std::optional<TMonotonicBracket> Start;
         std::map<TBoxStoragePoolId, TPool> Pools;
         std::map<TVSlotId, TSlot> Slots;
 
+        std::optional<TMonotonicBracket> ContinueClock(TWindowEnd next) const;
+        void UpdateWindowStart();
         void TrimHistory(TSlot& slot);
-        TBounds SlotBounds(const TSlot& slot, TMonotonic earliestStart, TMonotonic latestStart) const;
+        TBounds SlotBounds(const TSlot& slot, const TMonotonicBracket& start) const;
         static std::optional<ui64> IntegralDelta(const TIntegral& early, const TIntegral& late);
     };
 

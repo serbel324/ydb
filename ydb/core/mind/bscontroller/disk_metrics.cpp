@@ -94,6 +94,7 @@ void TBlobStorageController::AdvanceDiskTimeWindow() {
     if (DiskTimeRound && clock.Now() < DiskTimeRoundDeadline) {
         return;
     }
+    const TStoragePoolCostWindow::TWindowEnd end = TStoragePoolCostWindow::ReadWindowEnd(clock, *TAppData::TimeProvider);
     TDuration window;
     if (StorageConfig) {
         const auto& settings = StorageConfig->GetBlobStorageConfig().GetBscSettings();
@@ -104,13 +105,18 @@ void TBlobStorageController::AdvanceDiskTimeWindow() {
     if (DiskTimeRound) {
         // Finalize even on complete node silence. Each bound has its own coverage requirements.
         PublishedDiskTimeWindowEnd = DiskTimeRoundStartUtc;
+        const bool clockContinuous = DiskTimeWindow.IsClockContinuousThrough(end);
+        if (!clockContinuous) {
+            PublishedDiskTimeBounds.clear();
+        }
         for (const auto& [poolId, pool] : StoragePools) {
-            PublishedDiskTimeBounds[poolId] = DiskTimeWindow.GetBounds(poolId);
+            if (clockContinuous) {
+                PublishedDiskTimeBounds[poolId] = DiskTimeWindow.GetBounds(poolId);
+            }
             SysViewChangedStoragePools.insert(poolId);
         }
     }
 
-    const TStoragePoolCostWindow::TWindowEnd end = TStoragePoolCostWindow::ReadWindowEnd(clock, *TAppData::TimeProvider);
     if (!DiskTimeRound) {
         PublishedDiskTimeWindowEnd = end.Utc;
         for (const auto& [poolId, pool] : StoragePools) {

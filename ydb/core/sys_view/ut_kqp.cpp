@@ -1532,8 +1532,13 @@ Y_UNIT_TEST_SUITE(SystemView) {
         const auto& location = disk.GetVDiskLocation();
 
         constexpr ui64 fairSharePerRound = 1000;
+        constexpr ui64 chargedNs = 17;
+        constexpr ui64 burstNs = 31;
         const TDuration roundInterval = TDuration::Seconds(10);
         const TDuration window = TDuration::Minutes(5);
+        const TInstant warmAt = runtime.GetCurrentTime() + TDuration::Minutes(6);
+        const TInstant chargeAt = warmAt - TDuration::Minutes(1);
+        ui64 firstChargedRound = 0;
         const auto sendSample = [&](ui64 epoch, ui64 round) {
             THolder<TEvBlobStorage::TEvControllerUpdateDiskStatus> reply =
                 MakeHolder<TEvBlobStorage::TEvControllerUpdateDiskStatus>();
@@ -1548,9 +1553,15 @@ Y_UNIT_TEST_SUITE(SystemView) {
             sample->SetTrackerIncarnation(1);
             sample->SetFairShareNs(round * fairSharePerRound);
             sample->SetFairShareRemainder(0);
-            sample->SetModeledCostNs(0);
-            sample->SetBurstLowerNs(0);
-            sample->SetBurstUpperNs(0);
+            ui64 reportedCharge = 0;
+            ui64 reportedBurst = 0;
+            if (firstChargedRound && round >= firstChargedRound) {
+                reportedCharge = chargedNs;
+                reportedBurst = burstNs;
+            }
+            sample->SetModeledCostNs(reportedCharge);
+            sample->SetBurstLowerNs(reportedBurst);
+            sample->SetBurstUpperNs(reportedBurst);
             runtime.SendToPipe(pipe, sender, reply.Release());
         };
 
@@ -1562,6 +1573,9 @@ Y_UNIT_TEST_SUITE(SystemView) {
             runtime.AddObserver<TEvBlobStorage::TEvControllerSampleVDisks>([&](auto& ev) {
                 const auto& request = ev->Get()->Record;
                 if (report) {
+                    if (!firstChargedRound && runtime.GetCurrentTime() >= chargeAt) {
+                        firstChargedRound = request.GetRound();
+                    }
                     sendSample(request.GetEpoch(), request.GetRound());
                 } else if (!firstMissed) {
                     firstMissed = runtime.GetCurrentTime();
@@ -1607,10 +1621,10 @@ Y_UNIT_TEST_SUITE(SystemView) {
             });
         };
 
-        TYsonFieldChecker warm(readAt(runtime.GetCurrentTime() + TDuration::Minutes(6)), 5);
+        TYsonFieldChecker warm(readAt(warmAt), 5);
         warm.Uint64Greater(0);
-        warm.Uint64(0);
-        warm.Uint64(0);
+        warm.Uint64(chargedNs);
+        warm.Uint64(burstNs);
         warm.Uint64Greater(0);
         warm.Int64(window.MicroSeconds());
 

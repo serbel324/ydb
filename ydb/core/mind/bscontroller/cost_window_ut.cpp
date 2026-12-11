@@ -5,6 +5,7 @@
 #include <library/cpp/time_provider/monotonic_provider.h>
 #include <library/cpp/time_provider/time_provider.h>
 
+#include <algorithm>
 #include <limits>
 
 namespace NKikimr::NBsController {
@@ -44,6 +45,11 @@ namespace NKikimr::NBsController {
 
             void Open(ui64 seconds) {
                 Window.OpenRound(++Round, EndAt(seconds));
+            }
+
+            void Open(ui64 monotonicSeconds, ui64 utcSeconds) {
+                const TMonotonic time = TMonotonic::Seconds(monotonicSeconds);
+                Window.OpenRound(++Round, {time, time, TInstant::Seconds(utcSeconds)});
             }
 
             void Reply(ui64 seconds, TReading reading, const TVSlotId& slotId = Primary) {
@@ -190,12 +196,27 @@ namespace NKikimr::NBsController {
             fixture.Reply(49, Reading(40));
             fixture.Open(50);
             fixture.Reply(59, Reading(50)); // straddles the start at 55
+            fixture.Open(60);
             fixture.Open(100);
             fixture.Reply(101, Reading(100));
             fixture.Check(60, 60, std::nullopt);
             // Configuration can change before publishing an already sampled round.
             fixture.Window.SetWindow(TDuration::Seconds(40));
             fixture.Check(50, 50, std::nullopt);
+        }
+
+        Y_UNIT_TEST(LateRepliesKeepBaselineAcrossFifteenSecondRounds) {
+            TFixture fixture;
+            fixture.Window.SetWindow(TDuration::Seconds(51));
+            for (ui64 opened = 0; opened <= 75; opened += 15) {
+                fixture.Open(opened);
+                TReading reading = Reading(opened);
+                reading.SetRound(fixture.Round);
+                fixture.Window.AddSample(Primary, TMonotonic::Seconds(opened) + TDuration::MilliSeconds(9'500), reading);
+            }
+            // The start at 24 is bracketed by the 15 and 30 UTC reads. The round
+            // opened at 15 replies at 24.5, leaving the round at 0 as the baseline.
+            fixture.Check(75, 75, 30);
         }
 
         Y_UNIT_TEST(ConfigurationClampsDurationAndMinimumHasTwoInteriorSamples) {
@@ -210,7 +231,7 @@ namespace NKikimr::NBsController {
                 fixture.Open(opened);
                 fixture.Reply(opened + 3, Reading(opened));
             }
-            fixture.Check(45, 45, 15);
+            fixture.Check(60, 60, 15);
         }
 
         Y_UNIT_TEST(SlowUtcReadNarrowsTheInteriorAndWidensTheOuterBrackets) {
@@ -250,11 +271,77 @@ namespace NKikimr::NBsController {
             UNIT_ASSERT_VALUES_EQUAL(end.Utc, TInstant::Seconds(630));
             fixture.Window.OpenRound(++fixture.Round, end);
             fixture.Reply(629, Reading(104'750'000'000)); // before the request
-            // Fair share fell from 1 to 0.25 disk seconds/s at 330. Only [330, 590]
-            // is measured inside every possible window. The actual [330, 630] budget is 75 s.
+            // Fair share fell from 1 to 0.25 disk seconds/s at 330. An earlier UTC
+            // read locates the start at 330. The end bracket only admits interior
+            // samples through 600, and the actual [330, 630] budget is 75 s.
             fixture.Check(std::nullopt, std::nullopt, 65'000'000'000);
             fixture.Reply(631, Reading(105'250'000'000));
-            fixture.Check(105'250'000'000, 105'250'000'000, 65'000'000'000);
+            fixture.Check(75'250'000'000, 75'250'000'000, 65'000'000'000);
+        }
+
+        Y_UNIT_TEST(ForwardUtcStepInvalidatesWindowUntilNewCoverage) {
+            constexpr ui64 nsPerSecond = 1'000'000'000;
+            TFixture fixture;
+            fixture.Window.SetWindow(TDuration::Minutes(5));
+            for (ui64 opened = 270; opened <= 570; opened += 10) {
+                fixture.Open(opened);
+                const ui64 fullRate = (std::min(opened, ui64{360}) - 270) * nsPerSecond;
+                const ui64 quarterRate = (std::max(opened, ui64{360}) - 360) * (nsPerSecond / 4);
+                fixture.Reply(opened, Reading(fullRate + quarterRate));
+            }
+            fixture.Check(142'500'000'000, 142'500'000'000, 142'500'000'000);
+
+            const TMonotonic afterStep = TMonotonic::Seconds(590);
+            UNIT_ASSERT(!fixture.Window.IsClockContinuousThrough({afterStep, afterStep, TInstant::Seconds(650)}));
+            fixture.Open(590, 650);
+            fixture.Reply(590, Reading(147'500'000'000));
+            fixture.Open(600, 660);
+            fixture.Reply(600, Reading(150'000'000'000));
+            // The UTC window starts at 360, with only 60 disk-seconds of fair share.
+            // A monotonic start computed from 600 would instead admit the higher rate before 360.
+            fixture.Check(std::nullopt, std::nullopt, std::nullopt);
+
+            fixture.Open(880, 940);
+            fixture.Reply(880, Reading(220'000'000'000));
+            fixture.Check(std::nullopt, std::nullopt, std::nullopt);
+            fixture.Open(890, 950);
+            fixture.Reply(890, Reading(222'500'000'000));
+            fixture.Check(75'000'000'000, 75'000'000'000, 75'000'000'000);
+        }
+
+        Y_UNIT_TEST(BackwardUtcStepWaitsForRepeatedLabelsToExpire) {
+            TFixture fixture;
+            fixture.Open(0);
+            fixture.Reply(0, Reading(0));
+            fixture.Open(20);
+            fixture.Reply(20, Reading(20));
+            fixture.Open(40);
+            fixture.Reply(40, Reading(40));
+            fixture.Check(40, 40, 40);
+
+            fixture.Open(50, 35);
+            fixture.Reply(50, Reading(50));
+            fixture.Open(60, 45);
+            fixture.Reply(60, Reading(60));
+            fixture.Open(70, 55);
+            fixture.Reply(70, Reading(70));
+            fixture.Open(100, 85);
+            fixture.Reply(100, Reading(100));
+            fixture.Check(std::nullopt, std::nullopt, std::nullopt);
+            fixture.Open(110, 95);
+            fixture.Reply(110, Reading(110));
+            fixture.Check(40, 40, 40);
+        }
+
+        Y_UNIT_TEST(SlowReadDoesNotHidePersistentClockStep) {
+            TFixture fixture;
+            fixture.Open(40);
+            // A backward step happens during this read. Its bracket still admits
+            // the old clock correspondence, but the next precise read disproves it.
+            fixture.Window.OpenRound(++fixture.Round,
+                {TMonotonic::Seconds(45), TMonotonic::Seconds(60), TInstant::Seconds(47)});
+            const TMonotonic next = TMonotonic::Seconds(65);
+            UNIT_ASSERT(!fixture.Window.IsClockContinuousThrough({next, next, TInstant::Seconds(55)}));
         }
 
         Y_UNIT_TEST(IncarnationChange) {
@@ -325,9 +412,10 @@ namespace NKikimr::NBsController {
         Y_UNIT_TEST(EmptyPoolAndControllerRestart) {
             TStoragePoolCostWindow window;
             window.SetPool(Pool, {}, TMonotonic::Seconds(10));
-            window.OpenRound(1, EndAt(309));
+            window.OpenRound(1, EndAt(10));
+            window.OpenRound(2, EndAt(309));
             UNIT_ASSERT(!window.GetBounds(Pool).ChargedNs);
-            window.OpenRound(2, EndAt(310));
+            window.OpenRound(3, EndAt(310));
             UNIT_ASSERT_VALUES_EQUAL(*window.GetBounds(Pool).ChargedNs, 0);
             window.RemovePool(Pool);
             UNIT_ASSERT(!window.GetBounds(Pool).ChargedNs);
