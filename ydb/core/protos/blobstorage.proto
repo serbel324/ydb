@@ -1324,6 +1324,7 @@ message TEvControllerRegisterNode {
     optional uint64 StorageConfigHash = 13;
 
     optional TEvControllerUpdateSyncerState SyncerState = 14; // a set of running syncers
+    optional bool SupportsVDiskConsumptionSampling = 15;
 }
 
 message TEvControllerUpdateNodeDrives {
@@ -1477,6 +1478,24 @@ message TVDiskStatus {
     optional bool OnlyPhantomsRemain = 7; // substate of REPLICATING status
 }
 
+message TEvControllerSampleVDisks {
+    optional uint64 Epoch = 1; // BS_CONTROLLER tablet generation
+    optional uint64 Round = 2;
+}
+
+message TVDiskConsumptionSample {
+    optional uint64 Epoch = 1;
+    optional uint64 Round = 2;
+    optional TVSlotId VSlotId = 3;
+    optional TVDiskID VDiskId = 4;
+    optional uint64 TrackerIncarnation = 5; // scoped to this running VDisk
+    optional uint64 ModeledCostNs = 6;
+    optional uint64 FairShareNs = 7;
+    optional uint32 FairShareRemainder = 8; // millionths of a nanosecond
+    optional uint64 BurstLowerNs = 9; // bounds on cumulative red time
+    optional uint64 BurstUpperNs = 10;
+}
+
 message TEvControllerUpdateDiskStatus {
     repeated NKikimrBlobStorage.TVDiskMetrics VDisksMetrics = 1;
     repeated NKikimrBlobStorage.TPDiskMetrics PDisksMetrics = 2;
@@ -1491,6 +1510,9 @@ message TEvControllerUpdateDiskStatus {
     // can be told apart. Once VDisk has reported its color, NodeWarden ignores the color in PDisk metrics for it, as
     // those are periodic snapshots that may be outdated by the time they arrive.
     optional uint64 VDiskSpaceSequence = 5;
+
+    // Fresh replies to TEvControllerSampleVDisks. These bypass cached and persisted disk metrics.
+    repeated TVDiskConsumptionSample ConsumptionSamples = 6;
 }
 
 message TEvGroupStatReport {

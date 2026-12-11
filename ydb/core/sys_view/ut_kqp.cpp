@@ -1,5 +1,9 @@
 #include "ut_common.h"
 
+#include <ydb/core/blobstorage/base/blobstorage_events.h>
+#include <ydb/core/testlib/actors/block_events.h>
+#include <ydb/core/testlib/basics/core/helpers.h>
+
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 #include <ydb/core/kqp/common/events/events.h>
 #include <ydb/core/kqp/executer_actor/kqp_executer.h>
@@ -16,6 +20,8 @@
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/value/value.h>
 
 #include <library/cpp/yson/node/node_io.h>
+
+#include <deque>
 
 namespace NKikimr {
 namespace NSysView {
@@ -1500,6 +1506,172 @@ Y_UNIT_TEST_SUITE(SystemView) {
         check.Null(); // SchemeshardId
         check.Uint64(2u); // StoragePoolId
         check.String("Default"); // VDiskKind
+    }
+
+    Y_UNIT_TEST(StoragePoolDiskTimeExpiresOnSilence) {
+        NKqp::TKikimrSettings settings;
+        settings.SetUseRealThreads(false).SetWithSampleTables(false);
+        NKqp::TKikimrRunner kikimr(settings);
+        TTestActorRuntime& runtime = *kikimr.GetTestServer().GetRuntime();
+        TTableClient client = kikimr.GetTableClient();
+
+        // Register a controllable reporter for the single dynamic VDisk created by the test server.
+        const TActorId sender = runtime.AllocateEdgeActor();
+        const auto registerReporter = [&](const TActorId& pipe) {
+            THolder<TEvBlobStorage::TEvControllerRegisterNode> registration = MakeHolder<TEvBlobStorage::TEvControllerRegisterNode>();
+            registration->Record.SetNodeID(runtime.GetNodeId());
+            registration->Record.SetSupportsVDiskConsumptionSampling(true);
+            runtime.SendToPipe(pipe, sender, registration.Release());
+            return runtime.GrabEdgeEventRethrow<TEvBlobStorage::TEvControllerNodeServiceSetUpdate>(sender);
+        };
+        TActorId pipe = runtime.ConnectToPipe(MakeBSControllerID(), sender, 0, GetPipeConfigWithRetries());
+        const TEvBlobStorage::TEvControllerNodeServiceSetUpdate::TPtr registered = registerReporter(pipe);
+        const auto& disks = registered->Get()->Record.GetServiceSet().GetVDisks();
+        UNIT_ASSERT_VALUES_EQUAL(disks.size(), 1);
+        const auto& disk = disks.Get(0);
+        const auto& location = disk.GetVDiskLocation();
+
+        constexpr ui64 fairSharePerRound = 1000;
+        constexpr ui64 chargedNs = 17;
+        constexpr ui64 burstNs = 31;
+        const TDuration roundInterval = TDuration::Seconds(10);
+        const TDuration window = TDuration::Minutes(5);
+        const TInstant warmAt = runtime.GetCurrentTime() + TDuration::Minutes(6);
+        const TInstant chargeAt = warmAt - TDuration::Minutes(1);
+        ui64 firstChargedRound = 0;
+        const auto sendSample = [&](ui64 epoch, ui64 round) {
+            THolder<TEvBlobStorage::TEvControllerUpdateDiskStatus> reply =
+                MakeHolder<TEvBlobStorage::TEvControllerUpdateDiskStatus>();
+            auto* sample = reply->Record.AddConsumptionSamples();
+            sample->SetEpoch(epoch);
+            sample->SetRound(round);
+            sample->MutableVDiskId()->CopyFrom(disk.GetVDiskID());
+            auto* slot = sample->MutableVSlotId();
+            slot->SetNodeId(location.GetNodeID());
+            slot->SetPDiskId(location.GetPDiskID());
+            slot->SetVSlotId(location.GetVDiskSlotID());
+            sample->SetTrackerIncarnation(1);
+            sample->SetFairShareNs(round * fairSharePerRound);
+            sample->SetFairShareRemainder(0);
+            ui64 reportedCharge = 0;
+            ui64 reportedBurst = 0;
+            if (firstChargedRound && round >= firstChargedRound) {
+                reportedCharge = chargedNs;
+                reportedBurst = burstNs;
+            }
+            sample->SetModeledCostNs(reportedCharge);
+            sample->SetBurstLowerNs(reportedBurst);
+            sample->SetBurstUpperNs(reportedBurst);
+            runtime.SendToPipe(pipe, sender, reply.Release());
+        };
+
+        bool report = true;
+        bool replay = false;
+        TInstant firstMissed;
+        NKikimrBlobStorage::TEvControllerSampleVDisks missedRequest;
+        const TTestActorRuntimeBase::TEventObserverHolder reporter =
+            runtime.AddObserver<TEvBlobStorage::TEvControllerSampleVDisks>([&](auto& ev) {
+                const auto& request = ev->Get()->Record;
+                if (report) {
+                    if (!firstChargedRound && runtime.GetCurrentTime() >= chargeAt) {
+                        firstChargedRound = request.GetRound();
+                    }
+                    sendSample(request.GetEpoch(), request.GetRound());
+                } else if (!firstMissed) {
+                    firstMissed = runtime.GetCurrentTime();
+                    missedRequest = request;
+                } else if (replay) {
+                    sendSample(missedRequest.GetEpoch(), missedRequest.GetRound());
+                    sendSample(request.GetEpoch() - 1, request.GetRound());
+                }
+                ev.Reset();
+            });
+
+        // Deliver publications through the selected deadline. SDK work may advance the simulated clock
+        // across further deadlines before returning, so retain later publications for subsequent reads.
+        std::deque<TInstant> publicationTimes;
+        TBlockEvents<IEventHandle> publications(runtime, [&](const IEventHandle::TPtr& event) {
+            if (event->GetTypeRewrite() != TEvBlobStorage::EvControllerUpdateSystemViews) {
+                return false;
+            }
+            publicationTimes.push_back(runtime.GetCurrentTime());
+            return true;
+        });
+        const auto readAt = [&](TInstant publishedThrough) {
+            const TInstant flushAt = publishedThrough + TDuration::MilliSeconds(1);
+            if (runtime.GetCurrentTime() < flushAt) {
+                runtime.SimulateSleep(flushAt - runtime.GetCurrentTime());
+            }
+            size_t count = 0;
+            while (!publicationTimes.empty() && publicationTimes.front() <= publishedThrough) {
+                publicationTimes.pop_front();
+                ++count;
+            }
+            UNIT_ASSERT_GT(count, 0);
+            publications.Unblock(count);
+            runtime.SimulateSleep(TDuration::MilliSeconds(1));
+            return kikimr.RunCall([&] {
+                TScanQueryPartIterator result = client.StreamExecuteScanQuery(R"(
+                    SELECT AvailableDiskTimeLowerBoundNs, ConsumedDiskTimeUpperBoundNs, BurstVDiskTimeUpperBoundNs,
+                           DiskTimeWindowEnd, DiskTimeWindowDuration
+                    FROM `/Root/.sys/ds_storage_pools`;
+                )").GetValueSync();
+                UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+                return NKqp::StreamResultToYson(result);
+            });
+        };
+
+        TYsonFieldChecker warm(readAt(warmAt), 5);
+        warm.Uint64Greater(0);
+        warm.Uint64(chargedNs);
+        warm.Uint64(burstNs);
+        warm.Uint64Greater(0);
+        warm.Int64(window.MicroSeconds());
+
+        report = false;
+        runtime.WaitFor("first missed disk-time sample", [&] { return static_cast<bool>(firstMissed); },
+            TDuration::Seconds(15));
+        const TActorId oldPipe = pipe;
+        pipe = runtime.ConnectToPipe(MakeBSControllerID(), sender, 0, GetPipeConfigWithRetries());
+        registerReporter(pipe);
+        runtime.ClosePipe(oldPipe, sender, 0);
+        const TInstant deadline = firstMissed + roundInterval;
+        UNIT_ASSERT_LT(runtime.GetCurrentTime(), deadline);
+        sendSample(missedRequest.GetEpoch(), missedRequest.GetRound()); // right round, different pipe
+        replay = true;
+        // At the first missed round the inclusive window starts 30 rounds ago and ends
+        // with the last successful sample one round ago: 29 measured increments remain.
+        const ui64 roundsPerWindow = window.MicroSeconds() / roundInterval.MicroSeconds();
+        TYsonFieldChecker missing(readAt(deadline), 5);
+        missing.Uint64((roundsPerWindow - 1) * fairSharePerRound);
+        missing.Null();
+        missing.Null();
+        missing.Uint64(firstMissed.MicroSeconds());
+        missing.Int64(window.MicroSeconds());
+
+        TYsonFieldChecker stale(readAt(deadline + roundInterval), 5);
+        stale.Uint64((roundsPerWindow - 2) * fairSharePerRound);
+        stale.Null();
+        stale.Null();
+        stale.Uint64((firstMissed + roundInterval).MicroSeconds());
+        stale.Int64(window.MicroSeconds());
+
+        replay = false;
+        const TInstant firstExpiredDeadline = firstMissed + window;
+        TYsonFieldChecker lastPair(readAt(firstExpiredDeadline - roundInterval), 5);
+        lastPair.Uint64(fairSharePerRound);
+        lastPair.Null();
+        lastPair.Null();
+        lastPair.Uint64((firstExpiredDeadline - roundInterval - roundInterval).MicroSeconds());
+        lastPair.Int64(window.MicroSeconds());
+
+        TYsonFieldChecker expired(readAt(firstExpiredDeadline), 5);
+        expired.Null();
+        expired.Null();
+        expired.Null();
+        expired.Uint64((firstExpiredDeadline - roundInterval).MicroSeconds());
+        expired.Int64(window.MicroSeconds());
+        publications.Stop().Unblock();
     }
 
     Y_UNIT_TEST(StoragePoolsRanges) {

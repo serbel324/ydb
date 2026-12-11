@@ -228,6 +228,7 @@ namespace NKikimr::NStorage {
                 EvRetrySlay,
                 EvRestartDrainReminder,
                 EvCleanupTemporaryPDisk,
+                EvSendConsumptionSamples,
             };
 
             struct TEvRestartDrainReminder : TEventLocal<TEvRestartDrainReminder, EvRestartDrainReminder> {
@@ -237,6 +238,7 @@ namespace NKikimr::NStorage {
                     : PDiskId(pdiskId), Generation(generation) {}
             };
             struct TEvSendDiskMetrics : TEventLocal<TEvSendDiskMetrics, EvSendDiskMetrics> {};
+            struct TEvSendConsumptionSamples : TEventLocal<TEvSendConsumptionSamples, EvSendConsumptionSamples> {};
             struct TEvUpdateStats : TEventLocal<TEvUpdateStats, EvUpdateStats> {};
             struct TEvUpdateNodeDrives : TEventLocal<TEvUpdateNodeDrives, EvUpdateNodeDrives> {};
 
@@ -873,6 +875,8 @@ namespace NKikimr::NStorage {
                 std::variant<std::monostate, ui64, TString> shredState = {});
 
         void Handle(TEvBlobStorage::TEvControllerUpdateDiskStatus::TPtr ev);
+        void Handle(TEvBlobStorage::TEvControllerSampleVDisks::TPtr ev);
+        void SendConsumptionSamples();
         void Handle(TEvBlobStorage::TEvControllerGroupMetricsExchange::TPtr ev);
         void Handle(TEvPrivate::TEvSendDiskMetrics::TPtr&);
         void Handle(TEvPrivate::TEvUpdateNodeDrives ::TPtr&);
@@ -1091,6 +1095,8 @@ namespace NKikimr::NStorage {
 
         bool VDiskStatusChanged = false;
         ui64 MetricsSequence = 0; // sequence number of the last TEvControllerUpdateDiskStatus sent to BS_CONTROLLER
+        std::pair<ui64, ui64> ConsumptionRound; // (controller generation, round) on the current pipe
+        std::vector<NKikimrBlobStorage::TVDiskConsumptionSample> PendingConsumptionSamples;
 
         STATEFN(StateOnline);
 

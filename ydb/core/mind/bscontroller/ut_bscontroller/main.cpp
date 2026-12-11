@@ -3318,6 +3318,155 @@ Y_UNIT_TEST_SUITE(BsControllerConfig) {
         });
     }
 
+    Y_UNIT_TEST(DiskTimeWindowAfterGroupMovesAwayAndBack) {
+        TEnvironmentSetup env(2, 1);
+        bool activeZone;
+        env.Prepare("", [](TTestActorRuntime&) {}, activeZone);
+        env.DisableLogging();
+        env.Runtime->EnableScheduleForActor(ResolveTablet(*env.Runtime, env.TabletId));
+
+        NKikimrBlobStorage::TConfigRequest config;
+        env.DefineBox(1, "box", {{"/dev/disk1", NKikimrBlobStorage::ROT, false, false, 0}}, env.GetNodes(), config);
+        env.DefineStoragePool(1, 1, "source", 1, NKikimrBlobStorage::ROT, {}, config, "none");
+        env.DefineStoragePool(1, 2, "destination", 0, NKikimrBlobStorage::ROT, {}, config, "none");
+        const auto created = env.Invoke(config);
+        UNIT_ASSERT_C(created.GetSuccess(), created.DebugString());
+
+        EnableDonorMode(&env);
+        const TBaseConfig before = FetchBaseConfig(&env);
+        const TVSlot source = FindVSlot(before, before.GetGroup(0).GetVSlotId(0));
+        auto populate = MakePopulateRequest(source, FindSparePDisk(before, source.GetGroupId()));
+        populate.SetIgnoreGroupFailModelChecks(true); // This fixture does not run VDisks.
+        const auto populated = env.Invoke(populate);
+        UNIT_ASSERT_C(populated.GetSuccess(), populated.DebugString());
+        const TVSlot primary = FindActiveVSlot(FetchBaseConfig(&env), source);
+        UNIT_ASSERT_VALUES_EQUAL(primary.DonorsSize(), 1);
+        UNIT_ASSERT(SameVSlotId(primary.GetDonors(0).GetVSlotId(), source.GetVSlotId()));
+
+        struct TReporter {
+            const TVSlot& Slot;
+            TActorId Sender;
+            TActorId Pipe;
+            ui64 ChargedNs = 0;
+        };
+        std::map<ui32, TReporter> reporters;
+        for (const TVSlot* slot : {&source, &primary}) {
+            const ui32 nodeId = slot->GetVSlotId().GetNodeId();
+            const ui32 nodeIndex = nodeId - env.Runtime->GetNodeId(0);
+            const TActorId sender = env.Runtime->AllocateEdgeActor(nodeIndex);
+            if (nodeIndex != env.NodeId) {
+                env.Runtime->RegisterService(MakeBlobStorageNodeWardenID(nodeId), sender, nodeIndex);
+            }
+            const TActorId pipe = env.Runtime->ConnectToPipe(env.TabletId, sender, nodeIndex, GetPipeConfigWithRetries());
+            THolder<TEvBlobStorage::TEvControllerRegisterNode> registration =
+                MakeHolder<TEvBlobStorage::TEvControllerRegisterNode>();
+            registration->Record.SetNodeID(nodeId);
+            registration->Record.SetSupportsVDiskConsumptionSampling(true);
+            env.Runtime->SendToPipe(pipe, sender, registration.Release(), nodeIndex);
+            env.Runtime->GrabEdgeEventRethrow<TEvBlobStorage::TEvControllerNodeServiceSetUpdate>(sender);
+            UNIT_ASSERT(reporters.emplace(nodeId, TReporter{*slot, sender, pipe}).second);
+        }
+
+        ui64 lastRequestedRound = 0;
+        const TTestActorRuntimeBase::TEventObserverHolder sampling = env.Runtime->AddObserver<TEvBlobStorage::TEvControllerSampleVDisks>(
+            [&](TEvBlobStorage::TEvControllerSampleVDisks::TPtr& event) {
+                const ui32 nodeId = event->GetRecipientRewrite().NodeId();
+                const TReporter& reporter = reporters.at(nodeId);
+                const TVSlot& slot = reporter.Slot;
+                const auto& request = event->Get()->Record;
+                lastRequestedRound = std::max(lastRequestedRound, request.GetRound());
+                THolder<TEvBlobStorage::TEvControllerUpdateDiskStatus> reply =
+                    MakeHolder<TEvBlobStorage::TEvControllerUpdateDiskStatus>();
+                auto* sample = reply->Record.AddConsumptionSamples();
+                sample->SetEpoch(request.GetEpoch());
+                sample->SetRound(request.GetRound());
+                sample->MutableVSlotId()->CopyFrom(slot.GetVSlotId());
+                VDiskIDFromVDiskID(TVDiskID(slot.GetGroupId(), slot.GetGroupGeneration(), slot.GetFailRealmIdx(),
+                    slot.GetFailDomainIdx(), slot.GetVDiskIdx()), sample->MutableVDiskId());
+                sample->SetTrackerIncarnation(1);
+                sample->SetModeledCostNs(reporter.ChargedNs);
+                sample->SetBurstLowerNs(0);
+                sample->SetBurstUpperNs(0);
+                sample->SetFairShareNs(request.GetRound());
+                sample->SetFairShareRemainder(0);
+                env.Runtime->SendToPipe(reporter.Pipe, reporter.Sender, reply.Release(),
+                    nodeId - env.Runtime->GetNodeId(0));
+                event.Reset();
+            });
+
+        NKikimrSysView::TStoragePoolInfo origin;
+        NKikimrSysView::TStoragePoolInfo destination;
+        const TTestActorRuntimeBase::TEventObserverHolder observer = env.Runtime->AddObserver<TEvControllerUpdateSystemViews>(
+            [&](TEvControllerUpdateSystemViews::TPtr& event) {
+                const TControllerSystemViewsState& state = event->Get()->State;
+                if (const auto it = state.StoragePools.find({1, 1}); it != state.StoragePools.end()) {
+                    origin = it->second;
+                }
+                if (const auto it = state.StoragePools.find({1, 2}); it != state.StoragePools.end()) {
+                    destination = it->second;
+                }
+            });
+        const auto waitForEmptyWindow = [&] {
+            env.Runtime->WaitFor("a full window of empty pool membership", [&] {
+                return destination.HasAvailableDiskTimeLowerBoundNs();
+            }, TDuration::Minutes(6));
+            UNIT_ASSERT(destination.HasConsumedDiskTimeUpperBoundNs());
+            UNIT_ASSERT(destination.HasBurstVDiskTimeUpperBoundNs());
+            UNIT_ASSERT_VALUES_EQUAL(destination.GetAvailableDiskTimeLowerBoundNs(), 0);
+            UNIT_ASSERT_VALUES_EQUAL(destination.GetConsumedDiskTimeUpperBoundNs(), 0);
+            UNIT_ASSERT_VALUES_EQUAL(destination.GetBurstVDiskTimeUpperBoundNs(), 0);
+        };
+        waitForEmptyWindow();
+        env.Runtime->WaitFor("a sampled window for both slots", [&] {
+            return origin.HasConsumedDiskTimeUpperBoundNs();
+        }, env.Timeout);
+        UNIT_ASSERT_VALUES_EQUAL(origin.GetConsumedDiskTimeUpperBoundNs(), 0);
+        TReporter& donorReporter = reporters.at(source.GetVSlotId().GetNodeId());
+        donorReporter.ChargedNs += 31;
+        reporters.at(primary.GetVSlotId().GetNodeId()).ChargedNs += 17;
+        env.Runtime->WaitFor("primary and donor charges", [&] {
+            return origin.GetConsumedDiskTimeUpperBoundNs() > 0;
+        }, env.Timeout);
+        UNIT_ASSERT_VALUES_EQUAL(origin.GetConsumedDiskTimeUpperBoundNs(), 48);
+        UNIT_ASSERT_GT(origin.GetAvailableDiskTimeLowerBoundNs(), 0);
+        const ui64 previousEnd = destination.GetDiskTimeWindowEnd();
+        const TInstant beforeMoves = env.Runtime->GetCurrentTime();
+        const ui64 roundBeforeMoves = lastRequestedRound;
+
+        const auto move = [&](ui64 from, ui64 to, ui64 generation) {
+            NKikimrBlobStorage::TConfigRequest request;
+            auto* command = request.AddCommand()->MutableMoveGroups();
+            command->SetBoxId(1);
+            command->SetOriginStoragePoolId(from);
+            command->SetOriginStoragePoolGeneration(generation);
+            command->SetTargetStoragePoolId(to);
+            command->SetTargetStoragePoolGeneration(generation);
+            command->AddExplicitGroupId(source.GetGroupId());
+            const auto response = env.Invoke(request);
+            UNIT_ASSERT_C(response.GetSuccess(), response.DebugString());
+        };
+        move(1, 2, 1);
+        donorReporter.ChargedNs += 71;
+        move(2, 1, 2);
+        UNIT_ASSERT(env.Runtime->GetCurrentTime() - beforeMoves < TStoragePoolCostWindow::RoundInterval);
+        UNIT_ASSERT_VALUES_EQUAL(lastRequestedRound, roundBeforeMoves);
+
+        env.Runtime->WaitFor("first finalized window after both group moves", [&] {
+            return destination.GetDiskTimeWindowEnd() > previousEnd;
+        }, env.Timeout);
+        for (const NKikimrSysView::TStoragePoolInfo* pool : {&origin, &destination}) {
+            UNIT_ASSERT_VALUES_EQUAL(pool->GetDiskTimeWindowEnd(), destination.GetDiskTimeWindowEnd());
+            UNIT_ASSERT(!pool->HasAvailableDiskTimeLowerBoundNs());
+            UNIT_ASSERT(!pool->HasConsumedDiskTimeUpperBoundNs());
+            UNIT_ASSERT(!pool->HasBurstVDiskTimeUpperBoundNs());
+        }
+
+        waitForEmptyWindow();
+        const TDuration window = TDuration::Minutes(5);
+        UNIT_ASSERT_VALUES_EQUAL(destination.GetDiskTimeWindowDuration(), static_cast<i64>(window.MicroSeconds()));
+        UNIT_ASSERT(TInstant::MicroSeconds(destination.GetDiskTimeWindowEnd()) >= beforeMoves + window);
+    }
+
     Y_UNIT_TEST(SelectAllGroups) {
         const int numGroups = 80;
         TEnvironmentSetup env(10, 1);

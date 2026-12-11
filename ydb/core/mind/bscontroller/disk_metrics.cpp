@@ -1,5 +1,8 @@
 #include "impl.h"
 
+#include <library/cpp/time_provider/monotonic_provider.h>
+#include <library/cpp/time_provider/time_provider.h>
+
 #include <util/generic/algorithm.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT BS_CONTROLLER
@@ -69,12 +72,109 @@ void TBlobStorageController::RecomputePDiskNumActiveDynamicSlots(TPDiskInfo *pdi
     });
 }
 
+void TBlobStorageController::RefreshDiskTimeMembers(const TBoxStoragePoolId& poolId, TMonotonic now) {
+    PublishedDiskTimeBounds.erase(poolId);
+    SysViewChangedStoragePools.insert(poolId);
+    if (!StoragePools.contains(poolId)) {
+        DiskTimeWindow.RemovePool(poolId);
+        return;
+    }
+
+    std::set<TVSlotId> slots;
+    for (auto it = StoragePoolGroups.lower_bound({poolId, TGroupId::Zero()});
+            it != StoragePoolGroups.end() && it->first == poolId; ++it) {
+        const TGroupInfo& group = *GroupMap.at(it->second);
+        for (const TVSlotInfo* slot : group.VDisksInGroup) {
+            slots.insert(slot->VSlotId);
+            slots.insert(slot->Donors.begin(), slot->Donors.end());
+        }
+    }
+    DiskTimeWindow.SetPool(poolId, slots, now);
+}
+
+void TBlobStorageController::AdvanceDiskTimeWindow() {
+    IMonotonicTimeProvider& clock = *AppData()->MonotonicTimeProvider;
+    if (DiskTimeRound && clock.Now() < DiskTimeRoundDeadline) {
+        return;
+    }
+    // Wall time labels the round. Coverage and deadlines use elapsed monotonic time.
+    const TInstant label = TAppData::TimeProvider->Now();
+    const TMonotonic end = clock.Now();
+    TDuration window;
+    if (StorageConfig) {
+        const auto& settings = StorageConfig->GetBlobStorageConfig().GetBscSettings();
+        window = TDuration::Seconds(settings.GetDiskTimeWindowSeconds());
+    }
+    DiskTimeWindow.SetWindow(window);
+    PublishedDiskTimeWindowDuration = DiskTimeWindow.GetWindow();
+    if (DiskTimeRound) {
+        // Finalize even on complete node silence. Each bound has its own coverage requirements.
+        PublishedDiskTimeWindowEnd = DiskTimeRoundStartUtc;
+        for (const auto& [poolId, pool] : StoragePools) {
+            PublishedDiskTimeBounds[poolId] = DiskTimeWindow.GetBounds(poolId);
+            SysViewChangedStoragePools.insert(poolId);
+        }
+    }
+
+    if (!DiskTimeRound) {
+        PublishedDiskTimeWindowEnd = label;
+        for (const auto& [poolId, pool] : StoragePools) {
+            RefreshDiskTimeMembers(poolId, end);
+        }
+    }
+
+    DiskTimeRoundStartUtc = label;
+    DiskTimeRoundDeadline = end + TStoragePoolCostWindow::RoundInterval;
+    DiskTimeWindow.OpenRound(++DiskTimeRound, end);
+    DiskTimeRoundSessions.clear();
+    // Compute-only nodes and nodes serving only static groups have no storage-pool slots.
+    for (auto it = VSlots.begin(); it != VSlots.end();) {
+        const TNodeId nodeId = it->first.NodeId;
+        it = VSlots.upper_bound(TVSlotId::MaxForPDisk(TPDiskId::MaxForNode(nodeId)));
+        const TNodeInfo* node = FindNode(nodeId);
+        if (node && node->ConnectedServerId && node->SupportsVDiskConsumptionSampling) {
+            std::unique_ptr<TEvBlobStorage::TEvControllerSampleVDisks> request =
+                std::make_unique<TEvBlobStorage::TEvControllerSampleVDisks>();
+            request->Record.SetEpoch(Executor()->Generation());
+            request->Record.SetRound(DiskTimeRound);
+            DiskTimeRoundSessions.emplace(nodeId, node->ConnectedServerId);
+            SendToWarden(nodeId, std::move(request), 0);
+        }
+    }
+}
+
+void TBlobStorageController::ReceiveDiskTimeSamples(const TEvBlobStorage::TEvControllerUpdateDiskStatus::TPtr& ev) {
+    const TNodeId nodeId = ev->Sender.NodeId();
+    const auto session = DiskTimeRoundSessions.find(nodeId);
+    const TMonotonic received = AppData()->MonotonicTimeProvider->Now();
+    if (received >= DiskTimeRoundDeadline || session == DiskTimeRoundSessions.end() || session->second != ev->Recipient) {
+        return;
+    }
+    for (const auto& sample : ev->Get()->Record.GetConsumptionSamples()) {
+        const TVSlotId slotId(sample.GetVSlotId());
+        if (sample.GetEpoch() != Executor()->Generation() || sample.GetRound() != DiskTimeRound ||
+                slotId.NodeId != nodeId || !sample.HasVDiskId()) {
+            continue;
+        }
+        const TVSlotInfo* slot = FindVSlot(slotId);
+        if (slot && !slot->IsBeingDeleted() && slot->GetVDiskId().SameDisk(sample.GetVDiskId())) {
+            DiskTimeWindow.AddSample(slotId, received, sample);
+        }
+    }
+}
+
 void TBlobStorageController::Handle(TEvBlobStorage::TEvControllerUpdateDiskStatus::TPtr &ev) {
     TabletCounters->Cumulative()[NBlobStorageController::COUNTER_UPDATE_DISK_METRICS_COUNT].Increment(1);
     TRequestCounter counter(TabletCounters, NBlobStorageController::COUNTER_UPDATE_DISK_METRICS_USEC);
 
     const TInstant now = TActivationContext::Now();
     auto& record = ev->Get()->Record;
+    if (record.ConsumptionSamplesSize()) {
+        ReceiveDiskTimeSamples(ev);
+        if (!record.VDisksMetricsSize() && !record.PDisksMetricsSize() && !record.VDiskStatusSize()) {
+            return; // samples are volatile and do not require a metrics transaction
+        }
+    }
     THashSet<TGroupId> groupsToCheck;
     std::vector<TPDiskId> pdiskIds;
     std::vector<TVSlotId> vslotIds;

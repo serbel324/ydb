@@ -2,6 +2,9 @@
 
 #include <ydb/core/blobstorage/pdisk/blobstorage_pdisk.h>
 
+#include <algorithm>
+#include <limits>
+
 namespace NKikimr {
 
 const TDiskOperationCostEstimator TBsCostModelBase::HDDEstimator{
@@ -74,17 +77,79 @@ ui64 TBsCostTracker::GetBucketCapacity() const {
 }
 
 void TBsCostTracker::CountRequest(ui64 cost) {
+    // Keep the full charge even when the bucket clips its debt. Never expose a wrapped total.
+    ui64 previous = ModeledCostNs.load(std::memory_order_seq_cst);
+    for (;;) {
+        if (cost > std::numeric_limits<ui64>::max() - previous) {
+            ModeledCostOverflow.store(true, std::memory_order_seq_cst);
+            break;
+        }
+        if (ModeledCostNs.compare_exchange_weak(previous, previous + cost,
+                std::memory_order_seq_cst, std::memory_order_seq_cst)) {
+            break;
+        }
+    }
     Bucket.Take(cost, GetBucketCapacity());
 }
 
-void TBsCostTracker::UpdatePDiskParameters(ui32 numOwners, ui32 expectedSlotCount) {
+void TBsCostTracker::AccumulateFairShare(TMonotonic now) {
+    if (!FairShareUpdatedAt || !FairShareNs) {
+        return;
+    }
+    if (now < *FairShareUpdatedAt) {
+        FairShareNs.reset();
+        return;
+    }
+    constexpr ui64 usPerSecond = 1'000'000;
+    const ui64 elapsedUs = (now - *FairShareUpdatedAt).MicroSeconds();
+    const unsigned __int128 numerator = static_cast<unsigned __int128>(elapsedUs) * FairShareRateNsPerSecond
+        + FairShareRemainder;
+    const unsigned __int128 wholeNs = numerator / usPerSecond;
+    if (wholeNs > std::numeric_limits<ui64>::max() - *FairShareNs) {
+        FairShareNs.reset();
+        return;
+    }
+    *FairShareNs += static_cast<ui64>(wholeNs);
+    FairShareRemainder = static_cast<ui32>(numerator % usPerSecond);
+    FairShareUpdatedAt = now;
+}
+
+void TBsCostTracker::UpdatePDiskParameters(ui32 numOwners, ui32 expectedSlotCount, IMonotonicTimeProvider& clock) {
     const ui64 totalTime = 1'000'000 * static_cast<ui64>(DiskTimeAvailableScale);
     const ui64 diskTimeAvailable = totalTime / numOwners;
-    Bucket.SetReplenishmentRate(diskTimeAvailable);
+    Bucket.SetReplenishmentRateAndPollBounds(diskTimeAvailable);
     MonGroup->DiskTimeAvailableCtr() = static_cast<i64>(diskTimeAvailable);
     if (expectedSlotCount > 0) {
-        MonGroup->DiskTimeFairShareNs() = static_cast<i64>(totalTime / expectedSlotCount);
+        const ui64 rate = totalTime / expectedSlotCount;
+        const TMonotonic before = clock.Now();
+        MonGroup->DiskTimeFairShareNs() = static_cast<i64>(rate);
+        const TMonotonic after = clock.Now();
+        AccumulateFairShare(before);
+        if (after < before) {
+            FairShareNs.reset();
+        }
+        // The gauge changes somewhere within the bracket. The smaller rate is valid
+        // throughout it. On the first publication the integral only starts at after.
+        FairShareRateNsPerSecond = std::min(FairShareRateNsPerSecond, rate);
+        AccumulateFairShare(after);
+        FairShareUpdatedAt = after;
+        FairShareRateNsPerSecond = rate;
     }
+}
+
+TBsCostTracker::TConsumptionSample TBsCostTracker::SampleConsumption(TMonotonic now) {
+    TConsumptionSample sample;
+    sample.ModeledCostNs = ModeledCostNs.load(std::memory_order_seq_cst);
+    if (ModeledCostOverflow.load(std::memory_order_seq_cst)) {
+        sample.ModeledCostNs.reset();
+    }
+    AccumulateFairShare(now);
+    if (FairShareUpdatedAt && FairShareNs) {
+        sample.FairShareNs = FairShareNs;
+        sample.FairShareRemainder = FairShareRemainder;
+    }
+    sample.Burst = Bucket.SampleRedTimeBounds();
+    return sample;
 }
 
 void TBsCostTracker::PublishBurstCounters() {

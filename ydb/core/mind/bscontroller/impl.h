@@ -17,6 +17,7 @@
 #include "self_heal.h"
 #include "storage_pool_stat.h"
 #include "database_space.h"
+#include "cost_window.h"
 #include "yaml_config_helpers.h"
 
 #include <ydb/core/base/bridge.h>
@@ -1139,6 +1140,7 @@ public:
         std::map<TString, NPDisk::TDriveData> KnownDrives;
         THashSet<TGroupId> WaitingForGroups;
         THashSet<TGroupId> GroupsRequested;
+        bool SupportsVDiskConsumptionSampling = false;
         bool DeclarativePDiskManagement = false;
         bool Registered = false;
 
@@ -1975,6 +1977,19 @@ private:
     IActor* CreateSystemViewsCollector();
     void UpdateSystemViews();
 
+    TStoragePoolCostWindow DiskTimeWindow;
+    ui64 DiskTimeRound = 0;
+    TMonotonic DiskTimeRoundDeadline;
+    TInstant DiskTimeRoundStartUtc;
+    TInstant PublishedDiskTimeWindowEnd;
+    TDuration PublishedDiskTimeWindowDuration;
+    std::map<TBoxStoragePoolId, TStoragePoolCostWindow::TBounds> PublishedDiskTimeBounds;
+    std::map<TNodeId, TActorId> DiskTimeRoundSessions;
+
+    void RefreshDiskTimeMembers(const TBoxStoragePoolId& poolId, TMonotonic now);
+    void AdvanceDiskTimeWindow();
+    void ReceiveDiskTimeSamples(const TEvBlobStorage::TEvControllerUpdateDiskStatus::TPtr& ev);
+
     struct TValidateConfigUpdatesParameters {
         bool FromGroupStateActor = false;
         bool SuppressFailModelChecking = false;
@@ -2001,7 +2016,7 @@ private:
     void CommitScrubUpdates(TConfigState& state, TTransactionContext& txc);
     void CommitStoragePoolStatUpdates(TConfigState& state);
     void CommitDatabaseSpaceUpdates(TConfigState& state, NIceDb::TNiceDb& db);
-    void CommitSysViewUpdates(TConfigState& state);
+    std::set<TBoxStoragePoolId> CommitSysViewUpdates(TConfigState& state);
     void CommitShredUpdates(TConfigState& state);
     void CommitSyncerUpdates(TConfigState& state, TTransactionContext& txc);
 

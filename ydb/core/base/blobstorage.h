@@ -533,6 +533,7 @@ struct TEvBlobStorage {
         EvDrainFullSyncTail,
         EvCancelFullSyncJob,
         EvAdoptFullSyncTail,
+        EvSampleVDisk,
 
         // internal proxy interface
         EvUnusedLocal1 = EvPut + 10 * 512, // Not used.    /// 268 637 184
@@ -619,6 +620,7 @@ struct TEvBlobStorage {
         EvControllerScrubStartQuantum               = 0x1003180e,
         EvControllerUpdateSystemViews               = 0x10031815,
         EvControllerDatabaseSpaceState              = 0x10031816,
+        EvControllerSampleVDisks                    = 0x10031817,
 
         // BlobCheckerOrchestrator <-> BSC interface
         EvBlobCheckerUpdateSettings                 = 0x10031820,
@@ -2819,6 +2821,8 @@ struct TEvBlobStorage {
     struct TEvControllerSelectGroups;
     struct TEvControllerGetGroup;
     struct TEvControllerUpdateDiskStatus;
+    struct TEvControllerSampleVDisks;
+    struct TEvSampleVDisk;
     struct TEvControllerUpdateGroupStat;
     struct TEvControllerUpdateNodeDrives;
     struct TEvControllerNodeServiceSetUpdate;

@@ -1,5 +1,6 @@
 #include "skeleton_oos_tracker.h"
 
+#include <ydb/core/blobstorage/base/blobstorage_events.h>
 #include <ydb/core/blobstorage/base/html.h>
 #include <ydb/core/blobstorage/vdisk/common/vdisk_context.h>
 #include <ydb/core/blobstorage/vdisk/common/vdisk_mongroups.h>
@@ -110,11 +111,37 @@ namespace NKikimr {
             MonGroup.CapacityAlert(StatusFlagToSpaceColor(msg->StatusFlags));
 
             if (msg->NumOwners > 0 && VCtx->CostTracker) {
-                VCtx->CostTracker->UpdatePDiskParameters(msg->NumOwners, msg->ExpectedSlotCount);
+                VCtx->CostTracker->UpdatePDiskParameters(msg->NumOwners, msg->ExpectedSlotCount,
+                    *AppData()->MonotonicTimeProvider);
             }
 
             Become(&TThis::WaitFunc);
             ctx.Schedule(DskTrackerInterval, new TEvents::TEvWakeup());
+        }
+
+        void Handle(TEvBlobStorage::TEvSampleVDisk::TPtr& ev) {
+            if (!VCtx->CostTracker) {
+                return;
+            }
+            // Sampling and fair-share rate changes are ordered in this actor's mailbox.
+            const TBsCostTracker::TConsumptionSample values = VCtx->CostTracker->SampleConsumption(
+                AppData()->MonotonicTimeProvider->Now());
+            auto& sample = ev->Get()->Sample;
+            if (values.ModeledCostNs) {
+                sample.SetModeledCostNs(*values.ModeledCostNs);
+            }
+            if (values.FairShareNs) {
+                sample.SetFairShareNs(*values.FairShareNs);
+                sample.SetFairShareRemainder(values.FairShareRemainder);
+            }
+            if (values.Burst) {
+                sample.SetBurstLowerNs(values.Burst->LowerNs);
+                sample.SetBurstUpperNs(values.Burst->UpperNs);
+            }
+            std::unique_ptr<TEvBlobStorage::TEvControllerUpdateDiskStatus> reply =
+                std::make_unique<TEvBlobStorage::TEvControllerUpdateDiskStatus>();
+            reply->Record.AddConsumptionSamples()->Swap(&sample);
+            Send(ev->Sender, std::move(reply));
         }
 
         void Handle(NMon::TEvHttpInfo::TPtr &ev, const TActorContext &ctx) {
@@ -203,12 +230,14 @@ namespace NKikimr {
         }
 
         STRICT_STFUNC(WaitFunc,
+            hFunc(TEvBlobStorage::TEvSampleVDisk, Handle)
             HFunc(NMon::TEvHttpInfo, Handle)
             HFunc(TEvents::TEvPoisonPill, HandlePoison)
             CFunc(TEvents::TSystem::Wakeup, HandleWakeup)
         )
 
         STRICT_STFUNC(AskFunc,
+            hFunc(TEvBlobStorage::TEvSampleVDisk, Handle)
             HFunc(NMon::TEvHttpInfo, Handle)
             HFunc(TEvents::TEvPoisonPill, HandlePoison)
             HFunc(NPDisk::TEvCheckSpaceResult, Handle)

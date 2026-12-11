@@ -204,8 +204,8 @@ namespace NKikimr::NStorage {
 
         const auto kind = vdisk.Config.HasVDiskKind() ? vdisk.Config.GetVDiskKind() : NKikimrBlobStorage::TVDiskKind::Default;
 
-        // just some random number of indicate VDisk actor restart
-        const ui64 whiteboardInstanceGuid = RandomNumber<ui64>();
+        // Identifies this VDisk start (including its cost tracker) across NodeWarden and process restarts.
+        const ui64 whiteboardInstanceGuid = 1 + RandomNumber<ui64>(Max<ui64>());
 
         const ui64 scrubCookie = ++LastScrubCookie;
 

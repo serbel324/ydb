@@ -836,7 +836,7 @@ namespace NKikimr::NBsController {
             CommitScrubUpdates(state, txc);
             CommitStoragePoolStatUpdates(state);
             CommitDatabaseSpaceUpdates(state, db); // uses group status flags computed by CommitStoragePoolStatUpdates
-            CommitSysViewUpdates(state);
+            const std::set<TBoxStoragePoolId> changedPoolMembers = CommitSysViewUpdates(state);
             CommitVirtualGroupUpdates(state);
             CommitShredUpdates(state);
             CommitSyncerUpdates(state, txc);
@@ -893,6 +893,13 @@ namespace NKikimr::NBsController {
             state.CheckConsistency();
             HasDataCenterPolicy |= state.DataCenterStates.Changed();
             state.Commit();
+            // Apply each committed transition, even if a group moves away and back between sampling rounds.
+            if (!changedPoolMembers.empty()) {
+                const TMonotonic membershipSince = AppData()->MonotonicTimeProvider->Now();
+                for (const TBoxStoragePoolId& poolId : changedPoolMembers) {
+                    RefreshDiskTimeMembers(poolId, membershipSince);
+                }
+            }
             ValidateInternalState();
 
             ScheduleVSlotReadyUpdate();
@@ -1091,22 +1098,40 @@ namespace NKikimr::NBsController {
             CommitDatabaseSpaceChanges(db);
         }
 
-        void TBlobStorageController::CommitSysViewUpdates(TConfigState& state) {
+        std::set<TBoxStoragePoolId> TBlobStorageController::CommitSysViewUpdates(TConfigState& state) {
+            std::set<TBoxStoragePoolId> changedPoolMembers;
             for (const auto& [base, overlay] : state.PDisks.Diff()) {
                 SysViewChangedPDisks.insert(overlay->first);
             }
             for (const auto& [base, overlay] : state.VSlots.Diff()) {
+                const bool wasMember = base && !base->second->IsBeingDeleted();
+                const bool isMember = overlay->second && !overlay->second->IsBeingDeleted();
+                if (wasMember && (!isMember || base->second->GroupId != overlay->second->GroupId)) {
+                    changedPoolMembers.insert(GroupMap.at(base->second->GroupId)->StoragePoolId);
+                }
+                if (isMember && (!wasMember || base->second->GroupId != overlay->second->GroupId)) {
+                    changedPoolMembers.insert(state.Groups.Find(overlay->second->GroupId)->StoragePoolId);
+                }
                 SysViewChangedPDisks.insert(overlay->first.ComprisingPDiskId());
                 SysViewChangedVSlots.insert(overlay->first);
                 SysViewChangedGroups.insert(overlay->second ? overlay->second->GroupId : base->second->GroupId);
             }
             for (const auto& [base, overlay] : state.Groups.Diff()) {
+                if (base && overlay->second && base->second->StoragePoolId != overlay->second->StoragePoolId) {
+                    changedPoolMembers.insert(base->second->StoragePoolId);
+                    changedPoolMembers.insert(overlay->second->StoragePoolId);
+                }
                 SysViewChangedGroups.insert(overlay->first);
                 if (overlay->second && overlay->second->BridgeProxyGroupId) {
                     SysViewChangedGroups.insert(*overlay->second->BridgeProxyGroupId);
                 }
             }
             for (const auto& [prev, cur] : Diff(&StoragePools, &state.StoragePools.Get())) {
+                if (!prev) {
+                    changedPoolMembers.insert(cur->first);
+                } else if (!cur) {
+                    changedPoolMembers.insert(prev->first);
+                }
                 SysViewChangedStoragePools.insert(cur ? cur->first : prev->first);
                 if (prev && cur && prev->second.BridgeMode != cur->second.BridgeMode) {
                     for (auto it = StoragePoolGroups.lower_bound({cur->first, TGroupId::Zero()});
@@ -1115,6 +1140,7 @@ namespace NKikimr::NBsController {
                     }
                 }
             }
+            return changedPoolMembers;
         }
 
         ui64 TBlobStorageController::TConfigState::ApplyConfigUpdates() {

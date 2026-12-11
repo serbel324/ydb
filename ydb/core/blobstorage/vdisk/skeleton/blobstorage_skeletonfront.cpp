@@ -2133,6 +2133,7 @@ namespace NKikimr {
 
         // while local db recovery is in progress, we use this state function to handle requests
         STRICT_STFUNC(StateLocalRecoveryInProgress,
+            IgnoreFunc(TEvBlobStorage::TEvSampleVDisk)
             HFunc(TEvBlobStorage::TEvVMovedPatch, DatabaseNotReadyHandle)
             HFunc(TEvBlobStorage::TEvVPatchStart, DatabaseNotReadyHandle)
             HFunc(TEvBlobStorage::TEvVPatchDiff, DatabaseNotReadyHandle)
@@ -2185,6 +2186,7 @@ namespace NKikimr {
 
         // while recovering sync guid we use this state function to handle requests
         STRICT_STFUNC(StateSyncGuidRecoveryInProgress,
+            fFunc(TEvBlobStorage::EvSampleVDisk, ForwardToSkeleton)
             hFunc(TEvMinHugeBlobSizeUpdate, Handle)
             HFunc(TEvBlobStorage::TEvVMovedPatch, DatabaseNotReadyHandle)
             HFunc(TEvBlobStorage::TEvVPatchStart, DatabaseNotReadyHandle)
@@ -2242,6 +2244,7 @@ namespace NKikimr {
         )
 
         STRICT_STFUNC(StateDatabaseError,
+            IgnoreFunc(TEvBlobStorage::TEvSampleVDisk)
             IgnoreFunc(TEvMinHugeBlobSizeUpdate)
             IgnoreFunc(TEvFrontRecoveryStatus)
             HFunc(TEvBlobStorage::TEvVMovedPatch, DatabaseErrorHandle)
@@ -2437,6 +2440,7 @@ namespace NKikimr {
         }
 
         STRICT_STFUNC(StateFunc,
+            fFunc(TEvBlobStorage::EvSampleVDisk, ForwardToSkeleton)
             HFunc(TEvBlobStorage::TEvVMovedPatch, Check)
             HFunc(TEvBlobStorage::TEvVPatchStart, Check)
             HFunc(TEvBlobStorage::TEvVPatchDiff, Check)
