@@ -1,10 +1,12 @@
 #include <ydb/core/base/tablet_pipe.h>
+#include <ydb/core/blobstorage/pdisk/blobstorage_pdisk.h>
 #include <ydb/core/blobstorage/ut_blobstorage/lib/env.h>
 #include <ydb/core/blobstorage/ut_blobstorage/lib/common.h>
 #include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo.h>
 #include <ydb/core/blobstorage/ut_blobstorage/lib/ut_helpers.h>
 
 #include <ydb/core/blobstorage/vdisk/common/vdisk_config.h>
+#include <ydb/core/sys_view/common/events.h>
 
 #include <util/string/printf.h>
 #include <util/system/type_name.h>
@@ -372,6 +374,86 @@ Y_UNIT_TEST_SUITE(DiskTimeAvailable) {
 }
 
 Y_UNIT_TEST_SUITE(VDiskConsumptionSampling) {
+    Y_UNIT_TEST(RealVDiskReportsWriteBurstAndFairShareToStoragePool) {
+        const TBlobStorageGroupInfo::TTopology topology(TBlobStorageGroupType::ErasureNone, 1, 1, 1, true);
+        std::unique_ptr<TEnvironmentSetup> env;
+        ui32 groupSize;
+        TBlobStorageGroupType groupType;
+        ui32 groupId;
+        std::vector<ui32> pdiskLayout;
+        SetupEnv(topology, env, groupSize, groupType, groupId, pdiskLayout, 1'000'000);
+
+        const TIntrusivePtr<TBlobStorageGroupInfo> group = env->GetGroupInfo(groupId);
+        const auto [nodeId, pdiskId, slotId] = DecomposeVDiskServiceId(group->GetActorId(0));
+        // The PDisk mock can start without an expected slot count. Set it before
+        // warming the window, while the actual group still occupies just one slot.
+        constexpr ui32 expectedSlots = 4;
+        const std::unique_ptr<NPDisk::TEvChangeExpectedSlotCountResult> change =
+            env->SyncQuery<NPDisk::TEvChangeExpectedSlotCountResult, NPDisk::TEvChangeExpectedSlotCount>(
+            MakeBlobStoragePDiskID(nodeId, pdiskId), expectedSlots, 1u);
+        UNIT_ASSERT_VALUES_EQUAL(change->Status, NKikimrProto::OK);
+
+        using TPoolRequest = NSysView::TEvSysView::TEvGetStoragePoolsRequest;
+        using TPoolResponse = NSysView::TEvSysView::TEvGetStoragePoolsResponse;
+        const auto readPool = [&]() -> NKikimrSysView::TStoragePoolInfo {
+            const TActorId edge = env->Runtime->AllocateEdgeActor(nodeId);
+            env->Runtime->SendToPipe(env->TabletId, edge, new TPoolRequest, 0, TTestActorSystem::GetPipeConfigWithRetries());
+            const TAutoPtr<TEventHandle<TPoolResponse>> reply = env->WaitForEdgeActorEvent<TPoolResponse>(edge);
+            const auto& record = reply->Get()->Record;
+            UNIT_ASSERT_VALUES_EQUAL(record.EntriesSize(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(record.GetEntries(0).GetInfo().GetName(), env->StoragePoolName);
+            return record.GetEntries(0).GetInfo();
+        };
+
+        const TIntrusivePtr<NMonitoring::TDynamicCounters> advancedCost =
+            GetHostedVDiskCounters(*env, topology, groupId).front()->FindSubgroup("subsystem", "advancedCost");
+        UNIT_ASSERT(advancedCost);
+        const TIntrusivePtr<NMonitoring::TDynamicCounters> writes = advancedCost->FindSubgroup("operation", "write");
+        UNIT_ASSERT(writes);
+        const NMonitoring::TDynamicCounters::TCounterPtr userWriteCost = writes->FindCounter("UserDiskCost");
+        const NMonitoring::TDynamicCounters::TCounterPtr redMs = advancedCost->FindCounter("BurstDetector_redMs");
+        const NMonitoring::TDynamicCounters::TCounterPtr fairShare = advancedCost->FindCounter("DiskTimeFairShareNs");
+        UNIT_ASSERT(userWriteCost && redMs && fairShare);
+
+        env->Sim(TDuration::Minutes(6));
+        const NKikimrSysView::TStoragePoolInfo before = readPool();
+        UNIT_ASSERT(before.HasConsumedDiskTimeUpperBoundNs());
+        UNIT_ASSERT(before.HasBurstVDiskTimeUpperBoundNs());
+        UNIT_ASSERT(before.HasAvailableDiskTimeLowerBoundNs());
+        constexpr i64 fairShareNsPerSecond = 1'000'000'000 / expectedSlots;
+        UNIT_ASSERT_VALUES_EQUAL(fairShare->Val(), fairShareNsPerSecond);
+        const i64 writeCostBefore = userWriteCost->Val();
+        const i64 redMsBefore = redMs->Val();
+        const TInstant writeStarted = env->Now();
+        constexpr ui32 blobSize = 8_MB;
+        env->PutBlob(groupId, TLogoBlobID(42, 1, 1, 0, blobSize, 0), TString(blobSize, 'x'));
+        env->Sim(TDuration::Seconds(2)); // Let the millisecond burst counter settle.
+        const i64 chargeNs = userWriteCost->Val() - writeCostBefore;
+        const i64 burstMs = redMs->Val() - redMsBefore;
+        const TInstant measurementFinished = env->Now();
+        env->Sim(TDuration::Seconds(40));
+
+        const NKikimrSysView::TStoragePoolInfo pool = readPool();
+        const TDuration window = TDuration::Minutes(5);
+        UNIT_ASSERT_VALUES_EQUAL(pool.GetDiskTimeWindowDuration(), static_cast<i64>(window.MicroSeconds()));
+        // Both fixture clocks follow the simulation clock, which we leave undisturbed here.
+        const TInstant end = TInstant::MicroSeconds(pool.GetDiskTimeWindowEnd());
+        UNIT_ASSERT(end - window < writeStarted && measurementFinished < end);
+        UNIT_ASSERT_GT(chargeNs, 0);
+        UNIT_ASSERT_GT(burstMs, 0);
+        UNIT_ASSERT(pool.HasConsumedDiskTimeUpperBoundNs());
+        UNIT_ASSERT(pool.HasBurstVDiskTimeUpperBoundNs());
+        UNIT_ASSERT(pool.HasAvailableDiskTimeLowerBoundNs());
+        UNIT_ASSERT_GE(pool.GetConsumedDiskTimeUpperBoundNs(), static_cast<ui64>(chargeNs));
+        // The monitoring counter rounds each cumulative endpoint down to milliseconds.
+        const ui64 observedBurstLowerNs = static_cast<ui64>(burstMs - 1) * 1'000'000 + 1;
+        UNIT_ASSERT_GE(pool.GetBurstVDiskTimeUpperBoundNs(), observedBurstLowerNs);
+        UNIT_ASSERT_VALUES_EQUAL(fairShare->Val(), fairShareNsPerSecond);
+        // Interior samples omit at most a minute at the edges with the simulated cadence.
+        UNIT_ASSERT_GE(pool.GetAvailableDiskTimeLowerBoundNs(), static_cast<ui64>(240 * fairShareNsPerSecond));
+        UNIT_ASSERT_LE(pool.GetAvailableDiskTimeLowerBoundNs(), static_cast<ui64>(300 * fairShareNsPerSecond));
+    }
+
     Y_UNIT_TEST(OnlyFreshRepliesFromCurrentVDiskReachController) {
         TTestCtxBase ctx({.NodeCount = 1, .Erasure = TBlobStorageGroupType::ErasureNone});
         ctx.CreateOneGroup();

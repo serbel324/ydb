@@ -1,5 +1,8 @@
 #include "impl.h"
 
+#include <library/cpp/time_provider/monotonic_provider.h>
+#include <library/cpp/time_provider/time_provider.h>
+
 #include <util/generic/algorithm.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT BS_CONTROLLER
@@ -94,7 +97,9 @@ void TBlobStorageController::AdvanceDiskTimeWindow() {
     if (DiskTimeRound && clock.Now() < DiskTimeRoundDeadline) {
         return;
     }
-    const TStoragePoolCostWindow::TWindowEnd end = TStoragePoolCostWindow::ReadWindowEnd(clock, *TAppData::TimeProvider);
+    // Wall time labels the round. Coverage and deadlines use elapsed monotonic time.
+    const TInstant label = TAppData::TimeProvider->Now();
+    const TMonotonic end = clock.Now();
     TDuration window;
     if (StorageConfig) {
         const auto& settings = StorageConfig->GetBlobStorageConfig().GetBscSettings();
@@ -105,27 +110,21 @@ void TBlobStorageController::AdvanceDiskTimeWindow() {
     if (DiskTimeRound) {
         // Finalize even on complete node silence. Each bound has its own coverage requirements.
         PublishedDiskTimeWindowEnd = DiskTimeRoundStartUtc;
-        const bool clockContinuous = DiskTimeWindow.IsClockContinuousThrough(end);
-        if (!clockContinuous) {
-            PublishedDiskTimeBounds.clear();
-        }
         for (const auto& [poolId, pool] : StoragePools) {
-            if (clockContinuous) {
-                PublishedDiskTimeBounds[poolId] = DiskTimeWindow.GetBounds(poolId);
-            }
+            PublishedDiskTimeBounds[poolId] = DiskTimeWindow.GetBounds(poolId);
             SysViewChangedStoragePools.insert(poolId);
         }
     }
 
     if (!DiskTimeRound) {
-        PublishedDiskTimeWindowEnd = end.Utc;
+        PublishedDiskTimeWindowEnd = label;
         for (const auto& [poolId, pool] : StoragePools) {
-            RefreshDiskTimeMembers(poolId, end.Latest);
+            RefreshDiskTimeMembers(poolId, end);
         }
     }
 
-    DiskTimeRoundStartUtc = end.Utc;
-    DiskTimeRoundDeadline = end.Latest + TStoragePoolCostWindow::RoundInterval;
+    DiskTimeRoundStartUtc = label;
+    DiskTimeRoundDeadline = end + TStoragePoolCostWindow::RoundInterval;
     DiskTimeWindow.OpenRound(++DiskTimeRound, end);
     DiskTimeRoundSessions.clear();
     // Compute-only nodes and nodes serving only static groups have no storage-pool slots.
