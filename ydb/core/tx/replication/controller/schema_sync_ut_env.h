@@ -36,6 +36,36 @@ struct TStopWorkerLog {
     THashSet<TWorkerId> Workers;
 };
 
+// Forwards everything to the source tx proxy; while armed, answers the describe of one path as unavailable.
+class TDescribeGate: public TActor<TDescribeGate> {
+public:
+    TDescribeGate(const TActorId& proxy, const TString& path, std::shared_ptr<std::atomic<bool>> armed)
+        : TActor(&TThis::StateWork)
+        , Proxy(proxy)
+        , Path(path)
+        , Armed(std::move(armed))
+    {
+    }
+
+    STATEFN(StateWork) {
+        if (ev->GetTypeRewrite() == TEvTxUserProxy::EvNavigate && Armed->load()
+            && ev->Get<TEvTxUserProxy::TEvNavigate>()->Record.GetDescribePath().GetPath() == Path)
+        {
+            auto result = MakeHolder<NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResultBuilder>();
+            result->Record.SetStatus(NKikimrScheme::StatusNotAvailable);
+            result->Record.SetPath(Path);
+            Send(ev->Sender, result.Release());
+            return;
+        }
+        TActivationContext::Forward(ev, Proxy);
+    }
+
+private:
+    const TActorId Proxy;
+    const TString Path;
+    std::shared_ptr<std::atomic<bool>> Armed;
+};
+
 // Forwards everything to the replication service; holds TEvStopWorker and TEvSchemaChangeResult while closed.
 class TServiceGate: public TActor<TServiceGate> {
 public:
@@ -286,6 +316,19 @@ public:
         return counters;
     }
 
+    TString TargetIssue(const TString& dstPath) {
+        const auto desc = Describe();
+        TStringBuilder issues;
+        for (const auto& target : desc.GetTargets()) {
+            if (target.GetDstPath() == dstPath) {
+                for (const auto& issue : target.GetIssues()) {
+                    issues << issue.message() << ";";
+                }
+            }
+        }
+        return issues;
+    }
+
     // RebootTablet() waits for TEvBoot via the test dispatcher, which does not work with real threads
     void RebootController() {
         RebootDestinationTablet(ControllerId);
@@ -346,6 +389,11 @@ public:
 
     void PokeCreateStreamQueue() {
         ForwardToTablet(Destination.GetRuntime(), ControllerId, Destination.GetSender(), new TEvPrivate::TEvCancelCreateStream());
+    }
+
+    // Another replication into /Root/dst, without schema sync.
+    void CreateLegacyReplication(const TString& name, const TString& srcRoot) {
+        CreateReplication(false, srcRoot, Source.GetEndpoint(), "root@builtin", name, ++NextTxId);
     }
 
     // Schema barrier replies to workers wait at the service while held.
@@ -488,16 +536,16 @@ public:
     }
 
 private:
-    void CreateReplication(bool schemaSync, const TString& srcRoot, const TString& endpoint, const TString& token) {
+    void CreateReplication(bool schemaSync, const TString& srcRoot, const TString& endpoint, const TString& token,
+            const TString& name = "replication", ui64 txId = 281474976715000) {
         namespace TEvSchemeShard = NSchemeShard::TEvSchemeShard;
         const ui64 schemeShard = Destination.GetPathId("/Root").OwnerId;
-        const ui64 txId = 281474976715000;
         auto request = MakeHolder<TEvSchemeShard::TEvModifySchemeTransaction>(txId, schemeShard);
         auto& tx = *request->Record.AddTransaction();
         tx.SetOperationType(NKikimrSchemeOp::ESchemeOpCreateReplication);
         tx.SetWorkingDir("/Root");
         auto& desc = *tx.MutableReplication();
-        desc.SetName("replication");
+        desc.SetName(name);
         *desc.MutableConfig() = MakeConfig(endpoint, schemaSync, srcRoot, token);
 
         auto& runtime = Destination.GetRuntime();
